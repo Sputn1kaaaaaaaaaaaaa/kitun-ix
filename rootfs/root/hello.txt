@@ -1,0 +1,2 @@
+Hello from the Kitun-ix ram filesystem!
+Try: cat hello.txt | wc
