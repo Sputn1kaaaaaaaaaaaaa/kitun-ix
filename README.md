@@ -1,5 +1,7 @@
 # Kitun-ix
 
+NOTE: THIS IS A FULL OVERHAUL!
+
 A small Unix-like operating system written from scratch for 32-bit x86 (i686).
 The build produces a bootable CD image, `build/kitunix.iso`, meant to be run in
 a virtual machine such as QEMU, VirtualBox or VMware, using BIOS/legacy boot.
