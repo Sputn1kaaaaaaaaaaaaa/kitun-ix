@@ -150,7 +150,7 @@ typedef struct {
 #define ARG_SPACE 8192
 
 /* Load an ELF image into a fresh address space and build its initial stack. */
-static int load_program(const char *path, char **argv, int argc, uint32_t **out_pd,
+static int load_program(const char *path, char **argv, int argc, int envc, uint32_t **out_pd,
                         uint32_t *out_entry, uint32_t *out_sp, uint32_t *out_brk,
                         inode_t **out_ino)
 {
@@ -161,15 +161,26 @@ static int load_program(const char *path, char **argv, int argc, uint32_t **out_
     if (ino->type != KX_T_FILE || ino->gen) return -EACCES;
     if (vfs_permission(ino, MAY_X)) return -EACCES;
     if (ino->size < sizeof(elf_hdr_t)) return -ENOEXEC;
+    /* in-memory files are used in place; files on disk are read in whole */
+    uint8_t *copy = NULL;
     const uint8_t *img = (const uint8_t *)ino->data;
+    if (ino->fs) {
+        if (ino->size > (16u << 20)) return -ENOMEM;
+        copy = kmalloc(ino->size);
+        if (!copy) return -ENOMEM;
+        if (vfs_read_inode(ino, (char *)copy, ino->size, 0) != (int)ino->size) { kfree(copy); return -EIO; }
+        img = copy;
+    }
     const elf_hdr_t *eh = (const elf_hdr_t *)img;
     if (memcmp(eh->ident, "\x7f" "ELF", 4) || eh->ident[4] != 1 || eh->ident[5] != 1 ||
-        eh->type != 2 || eh->machine != 3)
+        eh->type != 2 || eh->machine != 3 ||
+        eh->phoff + (uint32_t)eh->phnum * sizeof(elf_phdr_t) > ino->size) {
+        kfree(copy);
         return -ENOEXEC;
-    if (eh->phoff + (uint32_t)eh->phnum * sizeof(elf_phdr_t) > ino->size) return -ENOEXEC;
+    }
 
     uint32_t *pd = pd_create();
-    if (!pd) return -ENOMEM;
+    if (!pd) { kfree(copy); return -ENOMEM; }
     uint32_t brk = USER_BASE;
     int err = 0;
     for (int i = 0; i < eh->phnum; i++) {
@@ -189,22 +200,25 @@ static int load_program(const char *path, char **argv, int argc, uint32_t **out_
     for (uint32_t va = USER_STACK_TOP - USER_STACK_INIT; va < USER_STACK_TOP; va += PAGE_SIZE)
         if ((err = map_user_page(pd, va)) < 0) goto fail;
 
-    /* Layout (top down): strings | argv[] NULL | envp NULL | envp | argv | argc */
+    /* Layout (top down): strings | envp[] NULL | argv[] NULL | envp | argv | argc */
     uint32_t sp = USER_STACK_TOP;
-    uint32_t uargv[MAX_ARGS + 1];
-    for (int i = argc - 1; i >= 0; i--) {
+    uint32_t uptr[2 * MAX_ARGS + 2];
+    int total = argc + envc;
+    for (int i = total - 1; i >= 0; i--) {
         uint32_t len = strlen(argv[i]) + 1;
         sp -= len;
         copy_to_pd(pd, sp, argv[i], len);
-        uargv[i] = sp;
+        uptr[i] = sp;
     }
-    uargv[argc] = 0;
     sp &= ~15u;
     uint32_t zero = 0;
-    sp -= 4; copy_to_pd(pd, sp, &zero, 4);               /* envp[0] = NULL */
+    sp -= 4; copy_to_pd(pd, sp, &zero, 4);               /* envp NULL */
+    sp -= envc * 4;
+    copy_to_pd(pd, sp, uptr + argc, envc * 4);
     uint32_t envp_addr = sp;
-    sp -= (argc + 1) * 4;
-    copy_to_pd(pd, sp, uargv, (argc + 1) * 4);
+    sp -= 4; copy_to_pd(pd, sp, &zero, 4);               /* argv NULL */
+    sp -= argc * 4;
+    copy_to_pd(pd, sp, uptr, argc * 4);
     uint32_t argv_addr = sp;
     uint32_t head[3] = { (uint32_t)argc, argv_addr, envp_addr };
     sp -= 12;
@@ -215,9 +229,11 @@ static int load_program(const char *path, char **argv, int argc, uint32_t **out_
     *out_sp = sp;
     *out_brk = brk;
     if (out_ino) *out_ino = ino;
+    kfree(copy);
     return 0;
 fail:
     pd_destroy(pd);
+    kfree(copy);
     return err;
 }
 
@@ -246,7 +262,7 @@ int proc_spawn_init(const char *path)
     uint32_t *pd, entry, sp, brk;
     proc_t *saved = current;
     current = p;    /* vfs_lookup resolves relative to current->cwd */
-    int err = load_program(path, argv, 1, &pd, &entry, &sp, &brk, NULL);
+    int err = load_program(path, argv, 1, 0, &pd, &entry, &sp, &brk, NULL);
     current = saved;
     if (err < 0) { proc_release(p); return err; }
     p->pd = pd;
@@ -270,14 +286,13 @@ int proc_spawn_init(const char *path)
 
 int sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
 {
-    (void)uenvp;
     if (!user_str_ok(upath, 256)) return -EFAULT;
     char path[256];
     strlcpy(path, upath, sizeof path);
 
     /* Copy arguments into the kernel before the old image disappears. */
     char *buf = kmalloc(ARG_SPACE);
-    char **argv = kmalloc(sizeof(char *) * (MAX_ARGS + 1));
+    char **argv = kmalloc(sizeof(char *) * (2 * MAX_ARGS + 2));
     if (!buf || !argv) { kfree(buf); kfree(argv); return -ENOMEM; }
     int argc = 0, err = 0;
     uint32_t used = 0;
@@ -296,10 +311,25 @@ int sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
         }
     }
     if (argc == 0) { argv[0] = path; argc = 1; }
+    int envc = 0;
+    if (uenvp) {
+        for (;; envc++) {
+            if (!user_ok(&uenvp[envc], 4)) { err = -EFAULT; goto out; }
+            const char *a = uenvp[envc];
+            if (!a) break;
+            if (envc >= MAX_ARGS) { err = -E2BIG; goto out; }
+            if (!user_str_ok(a, ARG_SPACE)) { err = -EFAULT; goto out; }
+            uint32_t len = strlen(a) + 1;
+            if (used + len > ARG_SPACE) { err = -E2BIG; goto out; }
+            memcpy(buf + used, a, len);
+            argv[argc + envc] = buf + used;
+            used += len;
+        }
+    }
 
     uint32_t *pd, entry, sp, brk;
     inode_t *ino;
-    err = load_program(path, argv, argc, &pd, &entry, &sp, &brk, &ino);
+    err = load_program(path, argv, argc, envc, &pd, &entry, &sp, &brk, &ino);
     if (err < 0) goto out;
     /* set-user-ID / set-group-ID programs run with the file owner's rights */
     if (ino->mode & S_ISUID) current->euid = ino->uid;

@@ -51,7 +51,11 @@
 #define SYS_SETGID    45
 #define SYS_CHMOD     46
 #define SYS_CHOWN     47
-#define NSYSCALLS     48
+#define SYS_MOUNT     48
+#define SYS_UMOUNT    49
+#define SYS_SYNC      50
+#define SYS_STATFS    51
+#define NSYSCALLS     52
 
 /* open() flags (Linux-compatible values). */
 #define O_RDONLY   0x0000
@@ -108,6 +112,19 @@
 #define KX_T_DIR  2
 #define KX_T_CHR  3
 #define KX_T_PIPE 4
+#define KX_T_BLK  5
+
+/* mount() flags */
+#define MNT_RDONLY 1
+
+struct kx_statfs {
+    char fstype[16];
+    char source[32];
+    unsigned int bsize;
+    unsigned int blocks, bfree;
+    unsigned int files, ffree;
+    unsigned int flags;     /* MNT_RDONLY */
+};
 
 struct kx_dirent {
     unsigned int ino;
@@ -185,6 +202,7 @@ struct kx_winsize {
 #define EFBIG        27
 #define ENOSPC       28
 #define ESPIPE       29
+#define EROFS        30
 #define EPIPE        32
 #define ERANGE       34
 #define ENAMETOOLONG 36

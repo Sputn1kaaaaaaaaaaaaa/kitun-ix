@@ -17,5 +17,9 @@ int rand(void);
 void srand(unsigned seed);
 void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *));
 char *getenv(const char *name);
+int setenv(const char *name, const char *value, int overwrite);
+int unsetenv(const char *name);
+int clearenv(void);
+extern char **environ;
 #define RAND_MAX 0x7fffffff
 #endif

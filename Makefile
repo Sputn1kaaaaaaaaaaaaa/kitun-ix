@@ -2,6 +2,9 @@
 #   make        -> build/kitunix.iso
 #   make run    -> boot the ISO in QEMU (VGA window + serial console on stdio)
 #   make test   -> headless boot + scripted shell session over the serial port
+#   make disk   -> create disk.img (64 MiB, blank) if it doesn't exist yet;
+#                  `make run` attaches it - run `setup` inside to install.
+#                  It lives outside build/ so `make clean` never erases it.
 
 CC      := gcc
 LD      := ld
@@ -37,7 +40,7 @@ ROOT_FILES := $(shell find rootfs -type f 2>/dev/null)
 
 ISO := $(B)/kitunix.iso
 
-.PHONY: all iso run run-nographic test clean
+.PHONY: all iso run run-nographic test clean disk
 all: iso
 iso: $(ISO)
 
@@ -113,12 +116,20 @@ $(ISO): $(B)/boot.bin $(B)/kernel.bin README.md
 	@echo "==> $@ ready ($$(du -h $@ | cut -f1))"
 
 QEMU := qemu-system-i386
-QEMU_FLAGS := -m 128M -cdrom $(ISO) -boot d
+DISK := disk.img
+DISK_SIZE := 64M
+QEMU_FLAGS := -m 128M -cdrom $(ISO) -boot d \
+	-drive file=$(DISK),format=raw,if=ide,index=0,media=disk
 
-run: $(ISO)
+disk: $(DISK)
+$(DISK):
+	truncate -s $(DISK_SIZE) $@
+	@echo "==> $@: blank $(DISK_SIZE) disk. Boot with 'make run', log in as root and run 'setup'."
+
+run: $(ISO) $(DISK)
 	$(QEMU) $(QEMU_FLAGS) -serial stdio
 
-run-nographic: $(ISO)
+run-nographic: $(ISO) $(DISK)
 	$(QEMU) $(QEMU_FLAGS) -display none -serial stdio
 
 test: $(ISO)

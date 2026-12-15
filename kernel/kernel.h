@@ -208,6 +208,14 @@ typedef struct inode {
     uint32_t mtime;
     uint32_t mode;           /* permission bits (07777) */
     int uid, gid;
+    uint32_t nlink;
+    struct ext2fs *fs;       /* NULL: lives only in memory (ramfs/dev/proc) */
+    uint32_t dino;           /* on-disk inode number */
+    int loaded;              /* directory entries read from disk */
+    int rofs;                /* part of a read-only tree (the CD's /bin when / is on disk) */
+    int blkdev;              /* KX_T_BLK: ATA device index */
+    struct inode *mounted;   /* mount point: lookups continue here */
+    struct inode *covered;   /* root of a mount: the mount point it hides */
     int nopen;
     int unlinked;
     struct inode *parent, *child, *next;
@@ -267,6 +275,38 @@ int sys_chown(const char *path, int uid, int gid);
 int vfs_permission(inode_t *n, int want);
 inode_t *vfs_lookup_err(const char *path, int *err);
 void kill_internal(int pid, int sig);
+inode_t *vfs_new_child(inode_t *parent, const char *name, int type);
+int vfs_read_inode(inode_t *n, char *buf, uint32_t len, uint32_t off);
+void vfs_mount_disk_root(void);
+int sys_mount(const char *src, const char *dst, int flags);
+int sys_umount(const char *dst);
+int sys_statfs(const char *path, struct kx_statfs *st);
+
+/* ---- ata.c ---- */
+void ata_init(void);
+void ata_flush(void);
+int disk_read(int dev, uint32_t off, void *buf, uint32_t n);
+int disk_write(int dev, uint32_t off, const void *buf, uint32_t n);
+uint32_t disk_size(int dev);
+int disk_present(int dev);
+const char *disk_model(int dev);
+
+/* ---- ext2.c ---- */
+struct ext2fs;
+int ext2_probe(int dev);
+inode_t *ext2_mount(int dev, int ro, int *err);
+void ext2_unmount(struct ext2fs *fs);
+int ext2_is_ro(struct ext2fs *fs);
+int ext2_load_dir(inode_t *dir);
+int ext2_read(inode_t *n, char *buf, uint32_t len, uint32_t off);
+int ext2_write(inode_t *n, const char *buf, uint32_t len, uint32_t off);
+int ext2_truncate(inode_t *n);
+int ext2_create(inode_t *dir, inode_t *n);
+int ext2_remove(inode_t *dir, inode_t *n);
+void ext2_release(inode_t *n);
+int ext2_rename(inode_t *odir, inode_t *n, inode_t *ndir, const char *newname);
+int ext2_sync_meta(inode_t *n);
+void ext2_statfs(struct ext2fs *fs, struct kx_statfs *st);
 
 /* ---- system ---- */
 void sys_reboot(int cmd);

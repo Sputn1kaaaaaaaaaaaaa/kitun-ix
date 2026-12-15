@@ -39,4 +39,8 @@ gid_t getegid(void);
 int setuid(uid_t uid);
 int setgid(gid_t gid);
 int chown(const char *path, int uid, int gid);
+int mount(const char *src, const char *dst, int flags);
+int umount(const char *dst);
+void sync(void);
+int statfs(const char *path, struct kx_statfs *st);
 #endif

@@ -1,0 +1,5 @@
+# /etc/profile - read by every interactive shell, before ~/.shrc
+export PATH=/bin:/sbin:/usr/bin
+alias ll='ls -l'
+alias la='ls -a'
+alias ..='cd ..'

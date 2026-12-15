@@ -11,9 +11,16 @@ shell and utilities are all part of this tree.
 
 ```
 make            # builds build/kitunix.iso
-make run        # boots it in QEMU (VGA window + serial console in this terminal)
-make test       # headless boot + 61 automated checks (serial console, PS/2 keyboard, users)
+make run        # boots it in QEMU (VGA window + serial console in this terminal),
+                # with disk.img (64 MB, created blank on first run) as its hard disk
+make test       # headless boots + automated checks: shell, PS/2 keyboard, users,
+                # installing to a disk and persistence across reboots (checked with e2fsck)
 ```
+
+The first time, the disk is blank and the system runs live from the CD. Log in
+as `root` and run `setup` to install onto the disk. After it reboots, everything
+you change is kept. `disk.img` lives outside `build/`, so `make clean` leaves it
+alone. Delete it to start over.
 
 Requirements on the build host: `gcc` with `-m32` support, GNU `ld`/`as`/`objcopy`,
 `genisoimage` (or `mkisofs`), `tar`, `make`, `python3`, and `qemu-system-i386`
@@ -26,7 +33,9 @@ QEMU with TCG and with KVM, from 32 MB to 2 GB of RAM, booting from the ISO
 ### VirtualBox / VMware (not tested yet)
 Create a VM of type "Other / Other (32-bit)" with at least 32 MB of RAM. Turn
 EFI off (legacy BIOS boot), attach `build/kitunix.iso` as the optical drive,
-and boot it.
+and boot it. To keep changes, add a hard disk on an **IDE** controller (the
+driver speaks ATA over the legacy IDE ports, not SATA/AHCI or NVMe), keep the CD
+first in the boot order, and run `setup`. Disks above 2 GB are used only up to 2 GB.
 
 ## What's inside
 
@@ -36,11 +45,12 @@ and boot it.
 | **CPU** | GDT with ring-0 and ring-3 segments and a TSS. IDT with all CPU exceptions, the remapped 8259 PIC, and an `int 0x80` system call gate. |
 | **Memory** | A bitmap physical frame allocator fed from the E820 map. Paging gives every process its own page directory. The kernel identity-maps 0–1 GiB with supervisor-only 4 MiB pages, and user space sits at 1–3 GiB with 4 KiB pages. The user stack grows on demand. The kernel heap uses kmalloc/kfree with coalescing. |
 | **Processes** | Preemptive round-robin scheduling at 100 Hz. Implements `fork` (full address-space copy), `execve` (ELF32 loader, argv), `exit`, `waitpid`, zombies and reparenting to init, process groups, `kill`, and ignorable signals. Faulting programs are killed with SIGSEGV and don't bring down the system. |
-| **Filesystem** | A VFS over a writable RAM filesystem, populated at boot from a ustar initrd linked into the kernel. Has `/dev` (`console`, `tty`, `null`, `zero`, `random`) and `/proc` (`meminfo`, `uptime`, `cpuinfo`, `version`, `mounts`). Supports pipes, `dup`/`dup2`, `rename`, `unlink`, `rmdir` and `lseek`. |
+| **Filesystem** | A VFS that caches directory trees in memory. Each tree is either RAM-only or backed by an **ext2** filesystem on disk, read and written by the kernel's own ext2 driver. Writes go to disk as each system call completes, so closing the VM window loses nothing. Mount points: `mount`/`umount` system calls, plus `statfs`. The live system comes from a ustar initrd linked into the kernel. `/dev` has `console`, `tty`, `null`, `zero`, `random` and the disks `hda`–`hdd`. `/proc` has `meminfo`, `uptime`, `cpuinfo`, `version`, `mounts` and `disks`. Also supports pipes, `dup`/`dup2`, `rename`, `unlink`, `rmdir` and `lseek`. |
+| **Disk** | ATA/IDE driver (PIO, LBA28) that probes all four IDE positions and skips the CD drive, with a write-through sector cache. |
 | **Drivers / TTY** | VGA text console with an ANSI escape parser (colors, cursor movement). 16550 serial console, mirrored for both input and output. PS/2 keyboard. CMOS RTC. PIT timer. The TTY has cooked mode with line editing (^C kills the foreground process group, plus ^D and ^U) and a raw mode. ACPI power-off and keyboard-controller reboot. |
-| **libc** (`libc/`) | Syscall wrappers, stdio (buffered `FILE`, printf family), malloc on top of `sbrk`, string functions, dirent and time. |
+| **libc** (`libc/`) | Syscall wrappers, stdio (buffered `FILE`, printf family), malloc on top of `sbrk`, string functions, dirent, time, and environment variables (`environ`, `getenv`/`setenv`, `PATH` search). |
 | **Users** | Real and effective uid/gid per process. Owner, group and mode on every file, checked on open, exec, path lookup, create, delete and rename. Supports setuid/setgid programs and the sticky bit. Syscalls: `setuid`, `setgid`, `chmod` and `chown`. The TTY has a no-echo mode for password entry. |
-| **Userland** (`user/`) | `init`, `login`, `useradd userdel passwd su id whoami chmod chown`, `sh`, `ls cat echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`. |
+| **Userland** (`user/`) | `init`, `login`, `useradd userdel passwd su id whoami chmod chown`, `sh`, `setup mkfs.ext2 mount umount df sync`, `ls cat more echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat env which ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`. |
 
 ### Users and logging in
 At boot you get a `login:` prompt. Log in as **root**, which has no password
@@ -63,14 +73,54 @@ id, whoami, chmod 640 f, chown alice:alice f, ls -l
     signal other users' processes, or reboot.
   - `/tmp` is sticky (1777).
   - `su` and `passwd` are set-user-ID root programs.
-- **Changes don't survive a reboot.** The filesystem lives in RAM, so new users
-  and passwords are lost when the VM restarts.
+- **Accounts survive reboots once the system is installed on a disk** (see below).
+  When running live from the CD, they are lost when the VM restarts.
+
+### Disks and persistence
+- **At boot,** if the first IDE disk (`/dev/hda`) holds an ext2 filesystem, it
+  becomes `/`. Otherwise the system runs live from the CD and says so on the
+  console.
+- **`setup`** (as root) installs onto the disk. It erases `/dev/hda`, formats it
+  with `mkfs.ext2`, copies `/etc`, `/root` and `/home` with their owners and
+  permissions, then reboots.
+- **On an installed system, `/bin` and `/sbin` still come from the CD,** read-only.
+  Booting a newer ISO upgrades every program while your files and accounts stay.
+  Put your own programs in `/usr/bin`, which is on `PATH`.
+- **`/tmp`, `/dev` and `/proc` are always in memory.** `/tmp` is empty after
+  every boot.
+- **More disks:** `mkfs.ext2 /dev/hdb`, then `mount /dev/hdb /mnt` (`-r` for
+  read-only), and `umount /mnt` when done. `df` shows free space, and `mount`
+  with no arguments lists the mounts.
+- **The on-disk format is standard ext2:** revision 1 with the filetype,
+  sparse_super and large_file features. You can inspect `disk.img` on Linux with
+  `e2fsck -fn disk.img` or `debugfs`, or mount it with `-o loop`.
 
 ### The shell
-Supports pipelines `a | b | c`, the redirections `<`, `>` and `>>`, background
-jobs `&`, and command lists `;`, `&&` and `||`. Quoting works with `'...'`,
-`"..."` and `\`. It expands `$?`, `$$` and `~`, and skips `#` comments. It can
-run scripts (`sh file`, `sh -c "cmd"`). Builtins: `cd pwd exit help jobs wait`.
+- **Syntax:**
+  - pipelines `a | b | c`;
+  - the redirections `<`, `>` and `>>`;
+  - background jobs `&`;
+  - command lists `;`, `&&` and `||`;
+  - quoting with `'...'`, `"..."` and `\`;
+  - `#` comments.
+- **Variables:** `NAME=value`, `export`, `unset`, `$NAME`, `${NAME}`, `$?`, `$$`
+  and `~`. A prefix assignment such as `FOO=1 cmd` applies to that command only.
+  There is no word splitting or globbing.
+- **Line editing:**
+  - Left and Right arrows, Home and End, Delete and Backspace.
+  - ^A, ^E, ^B and ^F move the cursor.
+  - ^K, ^U and ^W delete; ^L clears the screen; ^C cancels the line; ^D on an
+    empty line exits.
+- **History:** Up and Down arrows (or ^P and ^N), `history`, and `!!`, `!N`,
+  `!-N` and `!prefix`. It's saved to `~/.sh_history` as each command runs.
+- **Tab completion** works for commands (builtins, aliases and `PATH`) and for
+  file names. Press Tab twice to list all matches.
+- **Startup files:** `/etc/profile`, then `~/.shrc`. The defaults define the
+  aliases `ll`, `la` and `..`.
+- **Builtins:** `cd` (with `cd -`), `pwd`, `exit`, `logout`, `export`, `unset`,
+  `set`, `alias`, `unalias`, `.`/`source`, `type`, `history`, `jobs`, `wait`
+  and `help`.
+- **Scripts:** run them with `sh file` or `sh -c "cmd"`.
 
 ### Things to try
 
@@ -83,16 +133,17 @@ edit /root/notes.txt           (^S save, ^Q quit)
 sleep 100                      (then press ^C)
 memtest kernel                 (user code can't touch kernel memory)
 memtest fork                   (separate address spaces per process)
+setup                          (install to the hard disk; then changes persist)
+df; mount
+seq 1 500 | more
 poweroff
 ```
-
-The filesystem lives in RAM, so changes are lost on reboot.
 
 ## Source layout
 
 ```
 boot/boot.S        CD boot loader (16-bit -> 32-bit)
-kernel/            kernel (entry, interrupts, mm, processes, vfs, drivers, syscalls)
+kernel/            kernel (entry, interrupts, mm, processes, vfs, ext2, ata, drivers, syscalls)
 include/kx/abi.h   syscall numbers, structs, errno; shared by kernel and libc
 lib/fmt.c          printf formatting shared by kernel and libc
 libc/              user-space C library + crt0 + linker script

@@ -57,12 +57,15 @@ TESTS = [
 
 
 class Vm:
-    def __init__(self, iso):
+    def __init__(self, iso, disks=(), mem="128M"):
         self.mon_path = os.path.join(tempfile.mkdtemp(prefix="kxtest"), "mon.sock")
+        drive = []
+        for i, d in enumerate(disks):
+            drive += ["-drive", f"file={d},format=raw,if=ide,index={i},media=disk"]
         self.p = subprocess.Popen(
-            ["qemu-system-i386", "-m", "128M", "-cdrom", iso, "-boot", "d",
+            ["qemu-system-i386", "-m", mem, "-cdrom", iso, "-boot", "d",
              "-display", "none", "-serial", "stdio", "-no-reboot",
-             "-monitor", f"unix:{self.mon_path},server,nowait"],
+             "-monitor", f"unix:{self.mon_path},server,nowait"] + drive,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.buf = ""
         self.log = ""
@@ -124,6 +127,215 @@ class Vm:
             self.p.kill()
         except Exception:
             pass
+
+
+def waiting(b):
+    t = ANSI.sub("", b).rstrip()
+    return t.endswith(("#", "$", ":"))
+
+
+def fsck(img):
+    r = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)
+    return r.returncode == 0, r.stdout + r.stderr
+
+
+def run_steps(vm, steps, prefix):
+    """steps: (label, [lines to type], [must contain], [must not contain])"""
+    failures = 0
+    for label, lines, want, unwanted in steps:
+        out = ""
+        for line in lines:
+            vm.send(line)
+            time.sleep(0.3)
+            vm.read_until(waiting, 60)
+            time.sleep(0.2)
+            out += ANSI.sub("", vm.buf)
+        bad = [w for w in want if w not in out] + [u for u in unwanted if u in out]
+        print(f"[{'ok  ' if not bad else 'FAIL'}] {prefix}: {label}")
+        if bad:
+            print("       expected/unexpected:", bad)
+            print("       output:", out.strip().replace("\n", "\n               "))
+        failures += bool(bad)
+    return failures, len(steps)
+
+
+def boot_login(disks, user, password=None, mem="128M"):
+    vm = Vm(ISO, disks, mem)
+    if not vm.read_until(lambda b: "login: " in b, 40):
+        return vm, False
+    vm.send(user)
+    time.sleep(0.5)
+    vm.read_until(waiting, 10)
+    if password is not None:
+        vm.send(password)
+        vm.read_until(lambda b: ANSI.sub("", b).rstrip().endswith(("#", "$")), 10)
+    return vm, True
+
+
+def check(ok, label, detail=""):
+    print(f"[{'ok  ' if ok else 'FAIL'}] {label}")
+    if not ok and detail:
+        print("       " + detail.strip().replace("\n", "\n       "))
+    return 0 if ok else 1
+
+
+def shell_tests():
+    """Line editor, history, completion and variables (no disk)."""
+    vm, ok = boot_login([], "root")
+    if not ok:
+        return check(False, "shell: boot", vm.log), 1
+    LEFT, HOME, END, TAB, UP, CTRL_U = "\x1b[D", "\x01", "\x05", "\t", "\x1b[A", "\x15"
+    steps = [
+        ("variables", ["X=world; echo hello $X ${X}!"], ["hello world world!"], []),
+        ("export + env", ["export GREETING=hi; env | grep GREETING"], ["GREETING=hi"], []),
+        ("per-command assignment", ['FOO=bar env | grep FOO; echo "[$FOO]"'], ["FOO=bar\n[]"], []),
+        ("single quotes don't expand", ["echo '$X'"], ["\n$X\n"], []),
+        ("! before a closing quote is literal", ['echo "hi there!"'], ["\nhi there!\n"], ["event not found"]),
+        ("tab completes a command", ["ec" + TAB + "tab-ok"], ["\ntab-ok\n"], []),
+        ("tab completes a path", ["cat /etc/hostn" + TAB], ["\nkitunix\n"], []),
+        ("tab lists choices", ["ls /proc/m" + TAB + TAB + CTRL_U], ["meminfo", "mounts"], []),
+        ("cursor keys edit mid-line", ["echo abc" + LEFT + LEFT + "X"], ["\naXbc\n"], []),
+        ("^A / ^E", ["cho xyz" + HOME + "e" + END + "!"], ["\nxyz!\n"], []),
+        ("up arrow recalls history", [UP], ["\nxyz!\n"], []),
+        ("!! repeats", ["echo again", "!!"], ["echo again\nagain\n"], []),
+        ("history builtin", ["history 2"], ["  echo again\n", "  history 2"], []),
+        ("^C cancels the line", ["echo nope\x03"], ["^C"], ["\nnope"]),
+        ("aliases from /etc/profile", ["ll /etc/passwd; type ll"], ["-rw-r--r-- root", "aliased to 'ls -l'"], []),
+        ("~ and $HOME", ["echo ~ $HOME $USER"], ["/root /root root"], []),
+        ("cd -", ["cd /tmp; cd -"], ["\n/root\n"], []),
+        ("which / type", ["which ls; type cd"], ["/bin/ls", "cd is a shell builtin"], []),
+        ("history file", ["tail -1 ~/.sh_history"], ["tail -1 ~/.sh_history"], []),
+        ("~/.shrc is sourced", ["echo 'alias hey=\"echo from-shrc\"' > ~/.shrc; sh -c 'echo $SHELL'; su root", "hey", "exit"],
+         ["from-shrc"], []),
+    ]
+    f, n = run_steps(vm, steps, "shell")
+    # more: stops after a screenful, space shows the next page, q quits
+    vm.buf = ""
+    vm.send("seq 1 100 | more")
+    vm.read_until(lambda b: "--More--" in b, 10)
+    first = ANSI.sub("", vm.buf)
+    vm.buf = ""
+    vm.p.stdin.write(b" "); vm.p.stdin.flush()
+    vm.read_until(lambda b: "--More--" in b, 10)
+    second = ANSI.sub("", vm.buf)
+    vm.p.stdin.write(b"q"); vm.p.stdin.flush()
+    vm.read_until(lambda b: ANSI.sub("", b).rstrip().endswith("#"), 10)
+    f += check("\n24\n" in first and "\n25\n" not in first and "\n48\n" in second and "\n49\n" not in second,
+               "shell: more pages through output", first + second)
+    n += 1
+    f += check("no hard disk" in vm.log, "shell: boot without a disk says changes are not saved")
+    vm.send("poweroff")
+    try:
+        vm.p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    vm.close()
+    return f, n + 1
+
+
+def disk_tests():
+    """Install to a blank disk, then check that everything survives reboots."""
+    tmp = tempfile.mkdtemp(prefix="kxdisk")
+    disk, disk2 = os.path.join(tmp, "hda.img"), os.path.join(tmp, "hdb.img")
+    for d, size in ((disk, 64), (disk2, 16)):
+        with open(d, "wb") as f:
+            f.truncate(size << 20)
+    fails = total = 0
+
+    # boot 1: blank disk -> setup formats, installs and reboots (QEMU exits: -no-reboot)
+    vm, ok = boot_login([disk], "root")
+    fails += check(ok and "not formatted" in vm.log, "disk: blank disk is detected at boot", vm.log)
+    vm.send("setup")
+    vm.read_until(lambda b: "Type 'yes'" in b, 10)
+    vm.send("yes")
+    vm.read_until(lambda b: "Rebooting..." in b, 120)
+    try:
+        vm.p.wait(timeout=30)
+        done = "Installed." in vm.buf
+    except subprocess.TimeoutExpired:
+        done = False
+    fails += check(done, "disk: setup formats, installs and reboots", ANSI.sub("", vm.buf))
+    vm.close()
+    good, out = fsck(disk)
+    fails += check(good, "disk: e2fsck after setup", out)
+    total += 3
+
+    # boot 2: root is on the disk; make changes
+    vm, ok = boot_login([disk, disk2], "root")
+    fails += check(ok and "root filesystem is ext2 on hda" in vm.log, "disk: boots with / on ext2", vm.log)
+    steps = [
+        ("df and mount show the disk", ["df /; mount"], ["/dev/hda", "ext2", "/dev/hda on / type ext2 (rw)"], []),
+        ("useradd persists to disk", ["useradd -p pw2 eve"], ["created user 'eve'"], []),
+        ("write files", ["echo keep-me > /persist; mkdir -p /srv/a/b; echo x > /srv/a/b/c; seq 1 50000 > /srv/big; wc -c /srv/big"],
+         ["288894 /srv/big"], []),
+        ("rename a directory", ["mv /srv/a /srv/z; ls /srv/z/b"], ["c"], []),
+        ("rm -r on disk", ["mkdir -p /junk/d/e; echo 1 > /junk/d/f; rm -r /junk; ls / | grep -c junk"], ["\n0\n"], []),
+        ("mv between /tmp (memory) and disk", ["echo t > /tmp/t1; mv /tmp/t1 /root/t1; cat /root/t1; ls /tmp; echo END"], ["\nt\nEND"], []),
+        ("/bin comes from the CD (read-only)", ["touch /bin/x; mount | grep bin"], ["Read-only file system", "/bin type ramfs (ro)"], []),
+        ("eve sets up her shell", ["su eve", "echo 'alias hi=\"echo hello-from-shrc\"' > ~/.shrc; echo mine > ~/f; echo eve-was-here",
+                                    "exit"], ["eve-was-here"], []),
+        ("format a second disk", ["mkfs.ext2 /dev/hdb"], ["Creating ext2 filesystem on /dev/hdb", "Done"], []),
+        ("mount it, write, unmount", ["mkdir -p /mnt && mount /dev/hdb /mnt && echo on-hdb > /mnt/file && df /mnt && umount /mnt && ls /mnt; echo END"],
+         ["/dev/hdb", "ext2", "/mnt\nEND"], []),
+        ("mounted disk can't be written raw", ["mount /dev/hdb /mnt; cp /persist /dev/hdb; umount /mnt"],
+         ["Device or resource busy"], []),
+        ("mount refuses a non-ext2 device", ["mount /dev/null /mnt"], ["not a block device"], []),
+    ]
+    f, n = run_steps(vm, steps, "disk")
+    fails += f
+    total += n + 1
+    vm.send("poweroff")
+    try:
+        vm.p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    vm.close()
+    for d in (disk, disk2):
+        good, out = fsck(d)
+        fails += check(good, f"disk: e2fsck {os.path.basename(d)} after changes", out)
+        total += 1
+
+    # boot 3: everything is still there, logged in as the new user (also: a small 32 MB machine)
+    vm, ok = boot_login([disk, disk2], "eve", "pw2", mem="32M")
+    fails += check(ok, "disk: eve logs in after reboot (32 MB RAM)", vm.log)
+    steps = [
+        ("files survived", ["cat /persist ~/f /srv/z/b/c; wc -c /srv/big"], ["keep-me\nmine\nx\n", "288894 /srv/big"], []),
+        ("~/.shrc alias survived", ["hi"], ["hello-from-shrc"], []),
+        ("history survived", ["history"], ["eve-was-here"], []),
+        ("/tmp starts empty", ["ls -a /tmp; echo END"], ["echo END\nEND"], []),
+        ("second disk still holds its file", ["su root", "", "mount -r /dev/hdb /mnt; cat /mnt/file; touch /mnt/nope; umount /mnt"],
+         ["on-hdb", "Read-only file system"], []),
+        ("/usr/bin exists for your own programs", ["cp /bin/echo /usr/bin/myecho && chmod 755 /usr/bin/myecho && myecho custom-prog"], ["\ncustom-prog\n"], []),
+    ]
+    f, n = run_steps(vm, steps, "disk")
+    fails += f
+    total += n + 1
+    vm.send("echo last-write > /root/hard-stop")
+    vm.read_until(waiting, 10)
+    vm.p.kill()                     # pull the plug: no poweroff, no flush
+    vm.p.wait()
+    vm.close()
+    good, out = fsck(disk)
+    fails += check(good, "disk: e2fsck right after killing the VM (no shutdown)", out)
+    total += 1
+    vm, ok = boot_login([disk], "root")
+    vm.send("cat /root/hard-stop")
+    vm.read_until(waiting, 10)
+    fails += check(ok and "\nlast-write" in ANSI.sub("", vm.buf), "disk: a write survives a hard stop", vm.buf)
+    total += 1
+    vm.send("poweroff")
+    try:
+        vm.p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    vm.close()
+    for d in (disk, disk2):
+        good, out = fsck(d)
+        fails += check(good, f"disk: e2fsck {os.path.basename(d)} at the end", out)
+        total += 1
+    for d in (disk, disk2):
+        os.unlink(d)
+    return fails, total
 
 
 def main():
@@ -212,10 +424,6 @@ def main():
     ps2_check("edit with arrows/home/end, ^S, ^Q", kb_edit, "hello world.\ntwo")
 
     # ---- users, logins and permissions ----
-    def waiting(b):
-        t = ANSI.sub("", b).rstrip()
-        return t.endswith(("#", "$", ":"))
-
     USER_STEPS = [
         ("useradd bob", ["useradd -p s3cret bob"], ["created user 'bob' (uid 1000, gid 1000)"], []),
         ("useradd carol", ["useradd -p c4rol carol"], ["(uid 1001, gid 1001)"], []),
@@ -245,21 +453,9 @@ def main():
         ("userdel -r (via su to root)", ["su", "r00tpw", "userdel -r carol; grep -c carol /etc/passwd; ls /home"],
          ["deleted user 'carol' and its home directory", "\n0\n", "bob/"], ["carol/"]),
     ]
-    for label, lines, want, unwanted in USER_STEPS:
-        vm.buf = ""
-        for line in lines:
-            vm.send(line)
-            time.sleep(0.3)
-            vm.read_until(waiting, 15)
-            time.sleep(0.2)
-        out = ANSI.sub("", vm.buf)
-        bad = [w for w in want if w not in out] + [u for u in unwanted if u in out]
-        print(f"[{'ok  ' if not bad else 'FAIL'}] users: {label}")
-        if bad:
-            print("       expected/unexpected:", bad)
-            print("       output:", out.strip().replace("\n", "\n               "))
-        failures += bool(bad)
-        extra += 1
+    f, n = run_steps(vm, USER_STEPS, "users")
+    failures += f
+    extra += n
 
     # Clean shutdown via ACPI.
     vm.send("poweroff")
@@ -271,6 +467,10 @@ def main():
         failures += 1
     vm.close()
     total = len(TESTS) + 1 + extra
+    for fn in (shell_tests, disk_tests):
+        f, n = fn()
+        failures += f
+        total += n
     print(f"\n{total - failures}/{total} checks passed")
     return 1 if failures else 0
 

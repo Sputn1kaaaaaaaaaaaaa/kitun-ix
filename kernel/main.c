@@ -28,6 +28,7 @@ void cpu_brand(char *out, int n)
 
 void sys_reboot(int cmd)
 {
+    ata_flush();
     cli();
     if (cmd == RB_POWEROFF) {
         kprintf("Powering off...\n");
@@ -71,8 +72,10 @@ void kmain(uint32_t magic, mb_info_t *mb)
     keyboard_init();
     irq_install(4, (irq_handler_t)serial_irq);
 
+    ata_init();
     vfs_init();
     initrd_load(initrd_start, (uint32_t)(initrd_end - initrd_start));
+    vfs_mount_disk_root();
 
     char brand[64];
     cpu_brand(brand, sizeof brand);

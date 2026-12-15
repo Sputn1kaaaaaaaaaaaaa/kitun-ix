@@ -107,6 +107,8 @@ char *strerror(int e)
     case EFBIG: return "File too large";
     case ENOSPC: return "No space left on device";
     case ESPIPE: return "Illegal seek";
+    case EROFS: return "Read-only file system";
+    case EXDEV: return "Invalid cross-device link";
     case EPIPE: return "Broken pipe";
     case ERANGE: return "Result out of range";
     case ENAMETOOLONG: return "File name too long";

@@ -11,10 +11,9 @@ static int sys_uname(struct kx_utsname *u)
     strlcpy(u->version, "#1 " __DATE__ " " __TIME__, sizeof u->version);
     /* hostname comes from /etc/hostname when present */
     inode_t *h = vfs_lookup("/etc/hostname");
-    if (h && h->type == KX_T_FILE && h->size) {
-        uint32_t n = h->size < sizeof u->nodename - 1 ? h->size : sizeof u->nodename - 1;
-        memcpy(u->nodename, h->data, n);
-        for (uint32_t i = 0; i < n; i++) if (u->nodename[i] == '\n') u->nodename[i] = 0;
+    int n;
+    if (h && (n = vfs_read_inode(h, u->nodename, sizeof u->nodename - 1, 0)) > 0) {
+        for (int i = 0; i < n; i++) if (u->nodename[i] == '\n') u->nodename[i] = 0;
     } else {
         strcpy(u->nodename, "kitunix");
     }
@@ -137,6 +136,10 @@ void syscall_dispatch(regs_t *r)
     case SYS_SETGID:   ret = sys_setgid((int)a); break;
     case SYS_CHMOD:    ret = sys_chmod((const char *)a, b); break;
     case SYS_CHOWN:    ret = sys_chown((const char *)a, (int)b, (int)c); break;
+    case SYS_MOUNT:    ret = sys_mount((const char *)a, (const char *)b, (int)c); break;
+    case SYS_UMOUNT:   ret = sys_umount((const char *)a); break;
+    case SYS_SYNC:     ata_flush(); ret = 0; break;
+    case SYS_STATFS:   ret = sys_statfs((const char *)a, (struct kx_statfs *)b); break;
     default:           ret = -ENOSYS; break;
     }
     r->eax = (uint32_t)ret;

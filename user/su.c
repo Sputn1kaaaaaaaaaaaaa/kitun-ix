@@ -1,4 +1,5 @@
 /* su [-] [USER] - run a shell as another user (installed set-user-ID root). */
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -30,6 +31,11 @@ int main(int argc, char **argv)
     }
     if (setgid(gid) < 0 || setuid(uid) < 0) { perror("su: setuid"); return 1; }
     if (login && chdir(home) < 0) chdir("/");
+    if (login) { clearenv(); setenv("PATH", "/bin:/sbin:/usr/bin", 1); }
+    setenv("HOME", home, 1);
+    setenv("USER", target, 1);
+    setenv("LOGNAME", target, 1);
+    setenv("SHELL", shell, 1);
     char *args[] = { login ? "-sh" : "sh", NULL };
     execv(shell, args);
     perror(shell);

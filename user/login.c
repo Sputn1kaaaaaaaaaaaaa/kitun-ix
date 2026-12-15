@@ -54,6 +54,12 @@ int main(void)
     }
     show_file("/etc/motd");
     const char *shell = pw->pw_shell[0] ? pw->pw_shell : "/bin/sh";
+    clearenv();
+    setenv("HOME", pw->pw_dir, 1);
+    setenv("USER", pw->pw_name, 1);
+    setenv("LOGNAME", pw->pw_name, 1);
+    setenv("SHELL", shell, 1);
+    setenv("PATH", "/bin:/sbin:/usr/bin", 1);
     char *argv[] = { "-sh", NULL };
     execv(shell, argv);
     perror(shell);

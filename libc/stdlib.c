@@ -96,8 +96,10 @@ void exit(int code)
 
 void abort(void) { kill(getpid(), SIGABRT); _exit(134); }
 
+void __libc_init_env(char **envp);
 void __libc_start(int argc, char **argv, char **envp)
 {
+    __libc_init_env(envp);
     exit(main(argc, argv, envp));
 }
 

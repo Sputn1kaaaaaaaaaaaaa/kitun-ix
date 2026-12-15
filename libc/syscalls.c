@@ -95,6 +95,10 @@ int setuid(uid_t u) { return SC(SYS_SETUID, u, 0, 0); }
 int setgid(gid_t g) { return SC(SYS_SETGID, g, 0, 0); }
 int chmod(const char *p, mode_t m) { return SC(SYS_CHMOD, p, m, 0); }
 int chown(const char *p, int u, int g) { return SC(SYS_CHOWN, p, u, g); }
+int mount(const char *s, const char *d, int f) { return SC(SYS_MOUNT, s, d, f); }
+int umount(const char *d) { return SC(SYS_UMOUNT, d, 0, 0); }
+void sync(void) { SC(SYS_SYNC, 0, 0, 0); }
+int statfs(const char *p, struct kx_statfs *st) { return SC(SYS_STATFS, p, st, 0); }
 
 int kx_procinfo(int idx, struct kx_procinfo *pi) { return SC(SYS_PROCINFO, idx, pi, 0); }
 int kx_meminfo(struct kx_meminfo *m) { return SC(SYS_MEMINFO, m, 0, 0); }
@@ -132,40 +136,31 @@ int closedir(DIR *d)
 }
 
 /* ---- exec helpers ---- */
-static char *empty_env[] = { NULL };
+extern char **environ;
 
-int execv(const char *path, char *const argv[]) { return execve(path, argv, empty_env); }
+int execv(const char *path, char *const argv[]) { return execve(path, argv, environ); }
 
 int execvp(const char *file, char *const argv[])
 {
     if (strchr(file, '/')) return execv(file, argv);
-    static const char *dirs[] = { "/bin", "/sbin", "/usr/bin" };
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/bin:/sbin:/usr/bin";
     char buf[256];
     int err = ENOENT;
-    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
-        size_t dl = strlen(dirs[i]), fl = strlen(file);
-        if (dl + fl + 2 > sizeof buf) continue;
-        memcpy(buf, dirs[i], dl);
-        buf[dl] = '/';
-        memcpy(buf + dl + 1, file, fl + 1);
-        execv(buf, argv);
-        if (errno != ENOENT) err = errno;
+    while (*path) {
+        const char *e = strchr(path, ':');
+        size_t dl = e ? (size_t)(e - path) : strlen(path);
+        size_t fl = strlen(file);
+        if (dl && dl + fl + 2 <= sizeof buf) {
+            memcpy(buf, path, dl);
+            buf[dl] = '/';
+            memcpy(buf + dl + 1, file, fl + 1);
+            execv(buf, argv);
+            if (errno != ENOENT && errno != ENOTDIR) err = errno;
+        }
+        if (!e) break;
+        path = e + 1;
     }
     errno = err;
     return -1;
-}
-
-#include <pwd.h>
-char *getenv(const char *name)
-{
-    if (!strcmp(name, "PATH")) return "/bin:/sbin:/usr/bin";
-    if (!strcmp(name, "HOME") || !strcmp(name, "USER")) {
-        static char home[128], user[32];
-        struct passwd *pw = getpwuid(geteuid());
-        if (!pw) return !strcmp(name, "HOME") ? "/" : NULL;
-        strncpy(home, pw->pw_dir, sizeof home - 1);
-        strncpy(user, pw->pw_name, sizeof user - 1);
-        return !strcmp(name, "HOME") ? home : user;
-    }
-    return NULL;
 }
