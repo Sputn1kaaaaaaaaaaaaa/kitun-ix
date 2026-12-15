@@ -1,4 +1,4 @@
-/* /sbin/init: run /etc/rc, then keep a login shell alive and reap orphans. */
+/* /sbin/init: run /etc/rc, then keep a login prompt on the console and reap orphans. */
 #include <stdio.h>
 #include <unistd.h>
 #include <signal.h>
@@ -38,11 +38,11 @@ int main(void)
     if (pid > 0) wait_for(pid);
 
     for (;;) {
-        char *sh[] = { "/bin/sh", NULL };
-        pid = spawn(sh);
+        char *login[] = { "/bin/login", NULL };
+        pid = spawn(login);
         if (pid < 0) { sleep(1); continue; }
         wait_for(pid);
         tcsetpgrp(0, 0);
-        printf("\ninit: shell exited, respawning...\n\n");
+        printf("\n");
     }
 }

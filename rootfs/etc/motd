@@ -6,4 +6,5 @@
 
  Welcome to Kitun-ix 0.1.0 - a small Unix-like OS.
  Type 'help' for shell builtins, 'ls /bin' for programs.
+ Add a user with 'useradd NAME', set root's password with 'passwd'.
 

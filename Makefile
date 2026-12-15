@@ -77,6 +77,11 @@ $(ROOT)/sbin/%: $(B)/bin/%
 $(B)/initrd.tar: $(ROOT_BINS) $(ROOT_FILES)
 	@mkdir -p $(ROOT)
 	cp -r rootfs/. $(ROOT)/
+	mkdir -p $(ROOT)/home
+	chmod -R go-w $(ROOT)
+	chmod 600 $(ROOT)/etc/shadow
+	chmod 700 $(ROOT)/root
+	chmod 4755 $(ROOT)/bin/su $(ROOT)/bin/passwd
 	tar --format=ustar --owner=0 --group=0 -cf $@ -C $(ROOT) .
 
 # ---------- kernel ----------

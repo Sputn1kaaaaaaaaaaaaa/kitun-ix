@@ -87,6 +87,15 @@ sighandler_t signal(int sig, sighandler_t h)
     return r ? SIG_IGN : SIG_DFL;
 }
 
+uid_t getuid(void) { return sc(SYS_GETUID, 0, 0, 0); }
+uid_t geteuid(void) { return sc(SYS_GETEUID, 0, 0, 0); }
+gid_t getgid(void) { return sc(SYS_GETGID, 0, 0, 0); }
+gid_t getegid(void) { return sc(SYS_GETEGID, 0, 0, 0); }
+int setuid(uid_t u) { return SC(SYS_SETUID, u, 0, 0); }
+int setgid(gid_t g) { return SC(SYS_SETGID, g, 0, 0); }
+int chmod(const char *p, mode_t m) { return SC(SYS_CHMOD, p, m, 0); }
+int chown(const char *p, int u, int g) { return SC(SYS_CHOWN, p, u, g); }
+
 int kx_procinfo(int idx, struct kx_procinfo *pi) { return SC(SYS_PROCINFO, idx, pi, 0); }
 int kx_meminfo(struct kx_meminfo *m) { return SC(SYS_MEMINFO, m, 0, 0); }
 int kx_uname(struct kx_utsname *u) { return SC(SYS_UNAME, u, 0, 0); }
@@ -146,9 +155,17 @@ int execvp(const char *file, char *const argv[])
     return -1;
 }
 
+#include <pwd.h>
 char *getenv(const char *name)
 {
     if (!strcmp(name, "PATH")) return "/bin:/sbin:/usr/bin";
-    if (!strcmp(name, "HOME")) return "/root";
+    if (!strcmp(name, "HOME") || !strcmp(name, "USER")) {
+        static char home[128], user[32];
+        struct passwd *pw = getpwuid(geteuid());
+        if (!pw) return !strcmp(name, "HOME") ? "/" : NULL;
+        strncpy(home, pw->pw_dir, sizeof home - 1);
+        strncpy(user, pw->pw_name, sizeof user - 1);
+        return !strcmp(name, "HOME") ? home : user;
+    }
     return NULL;
 }

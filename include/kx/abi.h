@@ -43,7 +43,15 @@
 #define SYS_TTYMODE   37
 #define SYS_YIELD     38
 #define SYS_TTYSIZE   39
-#define NSYSCALLS     40
+#define SYS_GETUID    40
+#define SYS_GETEUID   41
+#define SYS_GETGID    42
+#define SYS_GETEGID   43
+#define SYS_SETUID    44
+#define SYS_SETGID    45
+#define SYS_CHMOD     46
+#define SYS_CHOWN     47
+#define NSYSCALLS     48
 
 /* open() flags (Linux-compatible values). */
 #define O_RDONLY   0x0000
@@ -88,6 +96,12 @@
 /* tty modes */
 #define TTY_COOKED 0
 #define TTY_RAW    1
+#define TTY_NOECHO 2      /* cooked line editing without echo (passwords) */
+
+/* permission bits */
+#define S_ISUID 04000
+#define S_ISGID 02000
+#define S_ISVTX 01000
 
 /* File types */
 #define KX_T_FILE 1
@@ -108,6 +122,9 @@ struct kx_stat {
     unsigned int size;
     unsigned int mtime;
     unsigned int nlink;
+    unsigned int mode;    /* permission bits incl. setuid/sticky */
+    unsigned int uid;
+    unsigned int gid;
 };
 
 struct kx_procinfo {
@@ -117,6 +134,7 @@ struct kx_procinfo {
     int state;            /* 'R','S','Z' */
     unsigned int mem_kb;
     unsigned int ticks;   /* CPU ticks consumed */
+    int uid;
     char name[32];
 };
 

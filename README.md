@@ -12,7 +12,7 @@ shell and utilities are all part of this tree.
 ```
 make            # builds build/kitunix.iso
 make run        # boots it in QEMU (VGA window + serial console in this terminal)
-make test       # headless boot + 40 automated checks (serial console and PS/2 keyboard)
+make test       # headless boot + 61 automated checks (serial console, PS/2 keyboard, users)
 ```
 
 Requirements on the build host: `gcc` with `-m32` support, GNU `ld`/`as`/`objcopy`,
@@ -39,7 +39,32 @@ and boot it.
 | **Filesystem** | A VFS over a writable RAM filesystem, populated at boot from a ustar initrd linked into the kernel. Has `/dev` (`console`, `tty`, `null`, `zero`, `random`) and `/proc` (`meminfo`, `uptime`, `cpuinfo`, `version`, `mounts`). Supports pipes, `dup`/`dup2`, `rename`, `unlink`, `rmdir` and `lseek`. |
 | **Drivers / TTY** | VGA text console with an ANSI escape parser (colors, cursor movement). 16550 serial console, mirrored for both input and output. PS/2 keyboard. CMOS RTC. PIT timer. The TTY has cooked mode with line editing (^C kills the foreground process group, plus ^D and ^U) and a raw mode. ACPI power-off and keyboard-controller reboot. |
 | **libc** (`libc/`) | Syscall wrappers, stdio (buffered `FILE`, printf family), malloc on top of `sbrk`, string functions, dirent and time. |
-| **Userland** (`user/`) | `init`, `sh`, `ls cat echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`. |
+| **Users** | Real and effective uid/gid per process. Owner, group and mode on every file, checked on open, exec, path lookup, create, delete and rename. Supports setuid/setgid programs and the sticky bit. Syscalls: `setuid`, `setgid`, `chmod` and `chown`. The TTY has a no-echo mode for password entry. |
+| **Userland** (`user/`) | `init`, `login`, `useradd userdel passwd su id whoami chmod chown`, `sh`, `ls cat echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`. |
+
+### Users and logging in
+At boot you get a `login:` prompt. Log in as **root**, which has no password
+until you set one with `passwd`. Root's home is `/root` (mode 700). Other
+users live in `/home/<name>`.
+
+```
+useradd alice              # asks for a password (or: useradd -p PASSWORD alice)
+su alice                   # become alice; 'exit' to come back
+passwd                     # change your own password (root can change anyone's)
+userdel -r alice           # delete the account and its home directory
+id, whoami, chmod 640 f, chown alice:alice f, ls -l
+```
+
+- **Accounts** live in `/etc/passwd`, `/etc/group` and `/etc/shadow`. Shadow is
+  root-only. Passwords are stored as salted, iterated SHA-256 hashes.
+- **The kernel enforces Unix permissions.** Every file has an owner, a group and
+  `rwx` bits. Processes have real and effective uid/gid.
+  - Ordinary users can't read `/etc/shadow`, write to `/etc`, enter `/root`,
+    signal other users' processes, or reboot.
+  - `/tmp` is sticky (1777).
+  - `su` and `passwd` are set-user-ID root programs.
+- **Changes don't survive a reboot.** The filesystem lives in RAM, so new users
+  and passwords are lost when the VM restarts.
 
 ### The shell
 Supports pipelines `a | b | c`, the redirections `<`, `>` and `>>`, background

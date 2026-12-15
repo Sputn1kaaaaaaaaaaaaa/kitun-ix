@@ -32,4 +32,11 @@ int dup2(int fd, int nfd);
 unsigned sleep(unsigned sec);
 int usleep(unsigned usec);
 int isatty(int fd);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+int setuid(uid_t uid);
+int setgid(gid_t gid);
+int chown(const char *path, int uid, int gid);
 #endif

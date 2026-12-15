@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <kitunix.h>
+#include <pwd.h>
 
 static void cpu_model(char *out, int n)
 {
@@ -44,7 +45,8 @@ int main(void)
         "\033[1;36m              ",
     };
     char info[8][96];
-    snprintf(info[0], 96, "\033[1;32mroot\033[0m@\033[1;32m%s\033[0m", u.nodename);
+    struct passwd *pw = getpwuid(geteuid());
+    snprintf(info[0], 96, "\033[1;32m%s\033[0m@\033[1;32m%s\033[0m", pw ? pw->pw_name : "?", u.nodename);
     snprintf(info[1], 96, "-------------");
     snprintf(info[2], 96, "\033[1;33mOS:\033[0m      %s %s %s", u.sysname, u.release, u.machine);
     snprintf(info[3], 96, "\033[1;33mKernel:\033[0m  %s", u.version);

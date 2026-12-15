@@ -151,12 +151,15 @@ typedef struct {
 
 /* Load an ELF image into a fresh address space and build its initial stack. */
 static int load_program(const char *path, char **argv, int argc, uint32_t **out_pd,
-                        uint32_t *out_entry, uint32_t *out_sp, uint32_t *out_brk)
+                        uint32_t *out_entry, uint32_t *out_sp, uint32_t *out_brk,
+                        inode_t **out_ino)
 {
-    inode_t *ino = vfs_lookup(path);
-    if (!ino) return -ENOENT;
+    int lerr;
+    inode_t *ino = vfs_lookup_err(path, &lerr);
+    if (!ino) return lerr;
     if (ino->type == KX_T_DIR) return -EISDIR;
-    if (ino->type != KX_T_FILE) return -EACCES;
+    if (ino->type != KX_T_FILE || ino->gen) return -EACCES;
+    if (vfs_permission(ino, MAY_X)) return -EACCES;
     if (ino->size < sizeof(elf_hdr_t)) return -ENOEXEC;
     const uint8_t *img = (const uint8_t *)ino->data;
     const elf_hdr_t *eh = (const elf_hdr_t *)img;
@@ -211,6 +214,7 @@ static int load_program(const char *path, char **argv, int argc, uint32_t **out_
     *out_entry = eh->entry;
     *out_sp = sp;
     *out_brk = brk;
+    if (out_ino) *out_ino = ino;
     return 0;
 fail:
     pd_destroy(pd);
@@ -242,7 +246,7 @@ int proc_spawn_init(const char *path)
     uint32_t *pd, entry, sp, brk;
     proc_t *saved = current;
     current = p;    /* vfs_lookup resolves relative to current->cwd */
-    int err = load_program(path, argv, 1, &pd, &entry, &sp, &brk);
+    int err = load_program(path, argv, 1, &pd, &entry, &sp, &brk, NULL);
     current = saved;
     if (err < 0) { proc_release(p); return err; }
     p->pd = pd;
@@ -294,8 +298,12 @@ int sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
     if (argc == 0) { argv[0] = path; argc = 1; }
 
     uint32_t *pd, entry, sp, brk;
-    err = load_program(path, argv, argc, &pd, &entry, &sp, &brk);
+    inode_t *ino;
+    err = load_program(path, argv, argc, &pd, &entry, &sp, &brk, &ino);
     if (err < 0) goto out;
+    /* set-user-ID / set-group-ID programs run with the file owner's rights */
+    if (ino->mode & S_ISUID) current->euid = ino->uid;
+    if (ino->mode & S_ISGID) current->egid = ino->gid;
 
     uint32_t *old = current->pd;
     current->pd = pd;
@@ -320,6 +328,8 @@ int sys_fork(void)
     if (!c->pd) { proc_release(c); return -ENOMEM; }
     c->ppid = current->pid;
     c->pgid = current->pgid;
+    c->uid = current->uid; c->euid = current->euid;
+    c->gid = current->gid; c->egid = current->egid;
     c->brk = current->brk;
     c->brk_base = current->brk_base;
     c->sig_ignore = current->sig_ignore;
@@ -393,24 +403,39 @@ static void signal_proc(proc_t *p, int sig)
     if (p->state == P_SLEEPING) p->state = P_RUNNABLE;
 }
 
+static int may_signal(proc_t *p)
+{
+    return current->euid == 0 || current->uid == p->uid || current->euid == p->uid;
+}
+
+/* Signal from the kernel itself (e.g. ^C on the tty): no permission check. */
+void kill_internal(int pid, int sig)
+{
+    for (int i = 1; i < NPROC; i++)
+        if (procs[i].state != P_UNUSED && (pid > 0 ? procs[i].pid == pid : procs[i].pgid == -pid))
+            signal_proc(&procs[i], sig);
+}
+
 int sys_kill(int pid, int sig)
 {
     if (sig < 0 || sig >= NSIG) return -EINVAL;
     if (pid > 0) {
         proc_t *p = proc_find(pid);
         if (!p) return -ESRCH;
+        if (!may_signal(p)) return -EPERM;
         if (sig) signal_proc(p, sig);
         return 0;
     }
     int grp = pid == 0 ? current->pgid : -pid;
-    int found = 0;
+    int found = 0, denied = 0;
     for (int i = 1; i < NPROC; i++) {
         if (procs[i].state != P_UNUSED && procs[i].pgid == grp) {
             found = 1;
+            if (!may_signal(&procs[i])) { denied = 1; continue; }
             if (sig) signal_proc(&procs[i], sig);
         }
     }
-    return found ? 0 : -ESRCH;
+    return !found ? -ESRCH : denied ? -EPERM : 0;
 }
 
 int sys_sbrk(int incr)
@@ -451,6 +476,7 @@ int sys_procinfo(int idx, struct kx_procinfo *pi)
         pi->state = p->state == P_ZOMBIE ? 'Z' : p->state == P_SLEEPING ? 'S' : 'R';
         pi->mem_kb = p->pid ? pd_user_pages(p->pd) * 4 + KSTACK_SIZE / 1024 : 0;
         pi->ticks = p->cpu_ticks;
+        pi->uid = p->uid;
         strlcpy(pi->name, p->name, sizeof pi->name);
         return i + 1;    /* next index */
     }

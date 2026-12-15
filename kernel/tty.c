@@ -12,7 +12,7 @@ static uint32_t intr_gen;
 int tty_fg_pgrp;
 int tty_mode = TTY_COOKED;
 
-static void echo(const char *s, uint32_t n) { console_write(s, n); }
+static void echo(const char *s, uint32_t n) { if (tty_mode != TTY_NOECHO) console_write(s, n); }
 
 static void ring_put(char c)
 {
@@ -31,10 +31,10 @@ void tty_input(char c)
     }
     switch (c) {
     case 3:   /* ^C */
-        echo("^C\n", 3);
+        console_write("^C\n", 3);
         line_len = 0;
         intr_gen++;
-        if (tty_fg_pgrp > 0) sys_kill(-tty_fg_pgrp, SIGINT);
+        if (tty_fg_pgrp > 0) kill_internal(-tty_fg_pgrp, SIGINT);
         wakeup(&ring);
         return;
     case 4:   /* ^D */
@@ -79,7 +79,7 @@ int tty_read(char *buf, uint32_t n)
 {
     uint32_t gen = intr_gen;
     while (r_count == 0) {
-        if (eof_pending && tty_mode == TTY_COOKED) { eof_pending--; return 0; }
+        if (eof_pending && tty_mode != TTY_RAW) { eof_pending--; return 0; }
         sleep_on(&ring);
         if (current->killed) return -EINTR;
         if (gen != intr_gen) return -EINTR;
@@ -90,7 +90,7 @@ int tty_read(char *buf, uint32_t n)
         r_tail = (r_tail + 1) % TTY_BUF;
         r_count--;
         buf[i++] = c;
-        if (c == '\n' && tty_mode == TTY_COOKED) break;
+        if (c == '\n' && tty_mode != TTY_RAW) break;
     }
     return (int)i;
 }

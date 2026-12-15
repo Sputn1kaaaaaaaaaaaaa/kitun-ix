@@ -155,6 +155,7 @@ enum { P_UNUSED = 0, P_EMBRYO, P_RUNNABLE, P_SLEEPING, P_ZOMBIE };
 struct file;
 typedef struct proc {
     int pid, ppid, pgid;
+    int uid, euid, gid, egid;
     int state;
     uint32_t kesp;
     uint8_t *kstack;
@@ -205,6 +206,8 @@ typedef struct inode {
     uint32_t size, cap;
     char *data;
     uint32_t mtime;
+    uint32_t mode;           /* permission bits (07777) */
+    int uid, gid;
     int nopen;
     int unlinked;
     struct inode *parent, *child, *next;
@@ -256,6 +259,14 @@ int sys_getcwd(char *buf, uint32_t n);
 int sys_pipe(int *fds);
 int sys_dup(int fd);
 int sys_dup2(int fd, int nfd);
+int sys_chmod(const char *path, uint32_t mode);
+int sys_chown(const char *path, int uid, int gid);
+#define MAY_X 1
+#define MAY_W 2
+#define MAY_R 4
+int vfs_permission(inode_t *n, int want);
+inode_t *vfs_lookup_err(const char *path, int *err);
+void kill_internal(int pid, int sig);
 
 /* ---- system ---- */
 void sys_reboot(int cmd);

@@ -128,12 +128,15 @@ class Vm:
 
 def main():
     vm = Vm(ISO)
-    ok = vm.read_until(lambda b: ANSI.sub("", b).rstrip().endswith("#"), 30)
+    ok = vm.read_until(lambda b: "login: " in b, 30)
+    if ok:
+        vm.send("root")
+        ok = vm.read_until(lambda b: ANSI.sub("", b).rstrip().endswith("#"), 10)
     if not ok:
-        print("FAIL: no shell prompt after boot\n" + vm.log)
+        print("FAIL: no login prompt / root shell after boot\n" + vm.log)
         vm.close()
         return 1
-    print("booted to shell prompt")
+    print("booted, logged in as root")
     failures = 0
     for cmd, want, unwanted in TESTS:
         vm.send(cmd)
@@ -207,6 +210,56 @@ def main():
         time.sleep(0.5)
         vm.type_ps2("cat /tmp/kb.txt\n")
     ps2_check("edit with arrows/home/end, ^S, ^Q", kb_edit, "hello world.\ntwo")
+
+    # ---- users, logins and permissions ----
+    def waiting(b):
+        t = ANSI.sub("", b).rstrip()
+        return t.endswith(("#", "$", ":"))
+
+    USER_STEPS = [
+        ("useradd bob", ["useradd -p s3cret bob"], ["created user 'bob' (uid 1000, gid 1000)"], []),
+        ("useradd carol", ["useradd -p c4rol carol"], ["(uid 1001, gid 1001)"], []),
+        ("home directories are private", ["ls -l /home"],
+         ["drwx------ bob      bob", "drwx------ carol    carol"], []),
+        ("su and passwd are set-user-ID root", ["ls -l /bin/su /bin/passwd"], ["-rwsr-xr-x root     root"], []),
+        ("chmod + chown", ["touch /tmp/f && chmod 640 /tmp/f && chown bob:bob /tmp/f && ls -l /tmp/f"],
+         ["-rw-r----- bob      bob"], []),
+        ("root can su to bob without a password", ["su bob", "whoami; id"],
+         ["bob\nuid=1000(bob) gid=1000(bob) groups=1000(bob)"], []),
+        ("bob cannot read /etc/shadow", ["cat /etc/shadow"], ["Permission denied"], ["root:"]),
+        ("bob cannot write to /etc", ["touch /etc/evil"], ["Permission denied"], []),
+        ("bob cannot enter /root", ["ls /root"], ["Permission denied"], []),
+        ("bob cannot kill init or power off", ["kill 1; poweroff"], ["Operation not permitted", "must be root"], []),
+        ("bob writes in /tmp", ["echo hi > /tmp/bobfile && ls -l /tmp/bobfile"], ["bob      bob"], []),
+        ("bob changes his password", ["passwd", "s3cret", "n3wpass", "n3wpass"],
+         ["password updated successfully"], ["s3cret", "n3wpass"]),
+        ("back to root", ["exit", "whoami"], ["root"], []),
+        ("root sets its own password", ["passwd", "r00tpw", "r00tpw"], ["password updated successfully"], ["r00tpw"]),
+        ("sticky /tmp: carol can't delete bob's file", ["su carol", "rm /tmp/bobfile"],
+         ["Operation not permitted"], []),
+        ("su with a wrong password fails", ["su", "wrong"], ["Authentication failure"], []),
+        ("su with the right password", ["su", "r00tpw", "whoami"], ["root"], []),
+        ("leave nested shells", ["exit", "exit", "whoami"], ["root"], []),
+        ("logout, then a wrong password", ["exit", "bob", "badpass"], ["Login incorrect"], ["badpass"]),
+        ("log in as bob", ["bob", "n3wpass", "pwd; whoami"], ["/home/bob\nbob"], []),
+        ("userdel -r (via su to root)", ["su", "r00tpw", "userdel -r carol; grep -c carol /etc/passwd; ls /home"],
+         ["deleted user 'carol' and its home directory", "\n0\n", "bob/"], ["carol/"]),
+    ]
+    for label, lines, want, unwanted in USER_STEPS:
+        vm.buf = ""
+        for line in lines:
+            vm.send(line)
+            time.sleep(0.3)
+            vm.read_until(waiting, 15)
+            time.sleep(0.2)
+        out = ANSI.sub("", vm.buf)
+        bad = [w for w in want if w not in out] + [u for u in unwanted if u in out]
+        print(f"[{'ok  ' if not bad else 'FAIL'}] users: {label}")
+        if bad:
+            print("       expected/unexpected:", bad)
+            print("       output:", out.strip().replace("\n", "\n               "))
+        failures += bool(bad)
+        extra += 1
 
     # Clean shutdown via ACPI.
     vm.send("poweroff")

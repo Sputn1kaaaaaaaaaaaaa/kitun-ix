@@ -14,6 +14,9 @@ static inode_t *inode_new(inode_t *parent, const char *name, int type)
     n->type = type;
     n->ino = next_ino++;
     n->mtime = now_epoch();
+    n->uid = current ? current->euid : 0;
+    n->gid = current ? current->egid : 0;
+    n->mode = type == KX_T_DIR ? 0755 : type == KX_T_CHR ? 0666 : 0644;
     n->parent = parent ? parent : n;
     if (parent) {
         /* keep children sorted by name */
@@ -85,7 +88,22 @@ int path_normalize(const char *cwd, const char *path, char *out, uint32_t outsz)
     return 0;
 }
 
-static inode_t *lookup_abs(const char *abs)
+/* Unix permission check against the caller's effective uid/gid. */
+int vfs_permission(inode_t *n, int want)
+{
+    if (!current || current->euid == 0) {
+        /* root may do anything, except execute a file with no x bit at all */
+        if ((want & MAY_X) && n->type == KX_T_FILE && !(n->mode & 0111)) return -EACCES;
+        return 0;
+    }
+    uint32_t bits;
+    if (current->euid == n->uid) bits = (n->mode >> 6) & 7;
+    else if (current->egid == n->gid) bits = (n->mode >> 3) & 7;
+    else bits = n->mode & 7;
+    return (bits & (uint32_t)want) == (uint32_t)want ? 0 : -EACCES;
+}
+
+static inode_t *lookup_abs_err(const char *abs, int *err)
 {
     inode_t *n = root;
     const char *s = abs;
@@ -94,19 +112,44 @@ static inode_t *lookup_abs(const char *abs)
         if (!*s) break;
         const char *e = s;
         while (*e && *e != '/') e++;
-        if (n->type != KX_T_DIR) return NULL;
+        if (n->type != KX_T_DIR) { *err = -ENOTDIR; return NULL; }
+        if (vfs_permission(n, MAY_X)) { *err = -EACCES; return NULL; }
         n = dir_find(n, s, e - s);
-        if (!n) return NULL;
+        if (!n) { *err = -ENOENT; return NULL; }
         s = e;
     }
     return n;
 }
 
-inode_t *vfs_lookup(const char *path)
+static inode_t *lookup_abs(const char *abs)
+{
+    int err;
+    return lookup_abs_err(abs, &err);
+}
+
+inode_t *vfs_lookup_err(const char *path, int *err)
 {
     char abs[256];
-    if (path_normalize(current ? current->cwd : "/", path, abs, sizeof abs) < 0) return NULL;
-    return lookup_abs(abs);
+    int e = path_normalize(current ? current->cwd : "/", path, abs, sizeof abs);
+    if (e < 0) { *err = e; return NULL; }
+    return lookup_abs_err(abs, err);
+}
+
+inode_t *vfs_lookup(const char *path)
+{
+    int err;
+    return vfs_lookup_err(path, &err);
+}
+
+/* May the caller add/remove entries in dir (and remove `victim` from it)? */
+static int may_modify_dir(inode_t *dir, inode_t *victim)
+{
+    int err = vfs_permission(dir, MAY_W | MAY_X);
+    if (err) return err;
+    if (victim && (dir->mode & S_ISVTX) && current->euid != 0 &&
+        current->euid != victim->uid && current->euid != dir->uid)
+        return -EPERM;   /* sticky directory such as /tmp */
+    return 0;
 }
 
 /* Resolve the parent directory of `path`; copies the last component to name. */
@@ -121,6 +164,22 @@ static int lookup_parent(const char *path, inode_t **dir, char *name)
     if (slash == abs) slash[1] = 0; else *slash = 0;
     inode_t *d = lookup_abs(abs);
     if (!d) return -ENOENT;
+    if (d->type != KX_T_DIR) return -ENOTDIR;
+    *dir = d;
+    return 0;
+}
+
+static int lookup_parent_err(const char *path, inode_t **dir, char *name)
+{
+    char abs[256];
+    int err = path_normalize(current->cwd, path, abs, sizeof abs);
+    if (err) return err;
+    if (!strcmp(abs, "/")) return -EEXIST;
+    char *slash = strrchr(abs, '/');
+    strlcpy(name, slash + 1, 60);
+    if (slash == abs) slash[1] = 0; else *slash = 0;
+    inode_t *d = lookup_abs_err(abs, &err);
+    if (!d) return err;
     if (d->type != KX_T_DIR) return -ENOTDIR;
     *dir = d;
     return 0;
@@ -213,11 +272,13 @@ static void add_proc(inode_t *dir, const char *name, int (*gen)(char *, int))
 {
     inode_t *n = inode_new(dir, name, KX_T_FILE);
     n->gen = gen;
+    n->mode = 0444;
 }
 
 void vfs_init(void)
 {
     root = inode_new(NULL, "", KX_T_DIR);
+    root->mode = 0755;
     inode_t *dev = inode_new(root, "dev", KX_T_DIR);
     add_dev(dev, "console", dev_console_read, dev_console_write);
     add_dev(dev, "tty", dev_console_read, dev_console_write);
@@ -225,12 +286,14 @@ void vfs_init(void)
     add_dev(dev, "zero", dev_zero_read, dev_sink_write);
     add_dev(dev, "random", dev_random_read, dev_sink_write);
     inode_t *proc = inode_new(root, "proc", KX_T_DIR);
+    proc->mode = 0555;
     add_proc(proc, "meminfo", proc_meminfo);
     add_proc(proc, "uptime", proc_uptime);
     add_proc(proc, "version", proc_version);
     add_proc(proc, "cpuinfo", proc_cpuinfo);
     add_proc(proc, "mounts", proc_mounts);
-    inode_new(root, "tmp", KX_T_DIR);
+    inode_t *tmp = inode_new(root, "tmp", KX_T_DIR);
+    tmp->mode = 01777;
 }
 
 /* ---------- initrd (ustar) ---------- */
@@ -262,11 +325,14 @@ void initrd_load(const uint8_t *tar, uint32_t len)
         }
         uint32_t size = octal(h + 124, 12);
         uint32_t mtime = octal(h + 136, 12);
+        uint32_t mode = octal(h + 100, 8) & 07777;
+        int uid = (int)octal(h + 108, 8), gid = (int)octal(h + 116, 8);
         char type = h[156];
         char abs[256];
         path_normalize("/", name, abs, sizeof abs);
         if (type == '5') {
-            mkdir_p(abs);
+            inode_t *d = mkdir_p(abs);
+            if (d != root) { d->mode = mode; d->uid = uid; d->gid = gid; d->mtime = mtime; }
         } else if (type == '0' || type == 0) {
             char *slash = strrchr(abs, '/');
             *slash = 0;
@@ -279,7 +345,7 @@ void initrd_load(const uint8_t *tar, uint32_t len)
                 memcpy(f->data, tar + off + 512, size);
                 f->size = f->cap = size;
             }
-            if (f) f->mtime = mtime;
+            if (f) { f->mtime = mtime; f->mode = mode; f->uid = uid; f->gid = gid; }
             nfiles++;
         }
         off += 512 + ((size + 511) & ~511u);
@@ -321,19 +387,24 @@ static file_t *fd_get(int fd)
 
 int vfs_open(const char *path, int flags, file_t **out)
 {
-    inode_t *n = vfs_lookup(path);
+    int err;
+    int acc = flags & O_ACCMODE;
+    inode_t *n = vfs_lookup_err(path, &err);
     if (!n) {
-        if (!(flags & O_CREAT)) return -ENOENT;
+        if (err != -ENOENT || !(flags & O_CREAT)) return err;
         inode_t *dir; char name[60];
-        int err = lookup_parent(path, &dir, name);
+        err = lookup_parent_err(path, &dir, name);
         if (err) return err;
         if (!name[0]) return -EINVAL;
+        if ((err = may_modify_dir(dir, NULL))) return err;
         n = inode_new(dir, name, KX_T_FILE);
         if (!n) return -ENOMEM;
-    } else if ((flags & O_CREAT) && (flags & O_EXCL)) {
-        return -EEXIST;
+    } else {
+        if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
+        int want = acc == O_RDONLY ? MAY_R : acc == O_WRONLY ? MAY_W : MAY_R | MAY_W;
+        if ((flags & O_TRUNC) && acc == O_RDONLY) want |= MAY_W;
+        if ((err = vfs_permission(n, want))) return err;
     }
-    int acc = flags & O_ACCMODE;
     if (n->type == KX_T_DIR && acc != O_RDONLY) return -EISDIR;
     if (n->gen && acc != O_RDONLY) return -EACCES;
     if ((flags & O_TRUNC) && n->type == KX_T_FILE && !n->gen && acc != O_RDONLY) {
@@ -503,13 +574,17 @@ static void fill_stat(inode_t *n, struct kx_stat *st)
     st->size = n->gen ? 0 : n->size;
     st->mtime = n->mtime;
     st->nlink = 1;
+    st->mode = n->mode;
+    st->uid = n->uid;
+    st->gid = n->gid;
 }
 
 int sys_stat(const char *path, struct kx_stat *st)
 {
     if (!user_str_ok(path, 256) || !user_ok(st, sizeof *st)) return -EFAULT;
-    inode_t *n = vfs_lookup(path);
-    if (!n) return -ENOENT;
+    int err;
+    inode_t *n = vfs_lookup_err(path, &err);
+    if (!n) return err;
     fill_stat(n, st);
     return 0;
 }
@@ -534,9 +609,10 @@ int sys_mkdir(const char *path)
     if (!user_str_ok(path, 256)) return -EFAULT;
     if (vfs_lookup(path)) return -EEXIST;
     inode_t *dir; char name[60];
-    int err = lookup_parent(path, &dir, name);
+    int err = lookup_parent_err(path, &dir, name);
     if (err) return err;
     if (!name[0]) return -EEXIST;
+    if ((err = may_modify_dir(dir, NULL))) return err;
     return inode_new(dir, name, KX_T_DIR) ? 0 : -ENOMEM;
 }
 
@@ -556,10 +632,12 @@ static void remove_inode(inode_t *n)
 int sys_unlink(const char *path)
 {
     if (!user_str_ok(path, 256)) return -EFAULT;
-    inode_t *n = vfs_lookup(path);
-    if (!n) return -ENOENT;
+    int err;
+    inode_t *n = vfs_lookup_err(path, &err);
+    if (!n) return err;
     if (n->type == KX_T_DIR) return -EISDIR;
     if (is_protected(n)) return -EPERM;
+    if ((err = may_modify_dir(n->parent, n))) return err;
     remove_inode(n);
     return 0;
 }
@@ -567,10 +645,12 @@ int sys_unlink(const char *path)
 int sys_rmdir(const char *path)
 {
     if (!user_str_ok(path, 256)) return -EFAULT;
-    inode_t *n = vfs_lookup(path);
-    if (!n) return -ENOENT;
+    int err;
+    inode_t *n = vfs_lookup_err(path, &err);
+    if (!n) return err;
     if (n->type != KX_T_DIR) return -ENOTDIR;
     if (is_protected(n)) return -EBUSY;
+    if ((err = may_modify_dir(n->parent, n))) return err;
     if (n->child) return -ENOTEMPTY;
     remove_inode(n);
     return 0;
@@ -579,12 +659,15 @@ int sys_rmdir(const char *path)
 int sys_rename(const char *from, const char *to)
 {
     if (!user_str_ok(from, 256) || !user_str_ok(to, 256)) return -EFAULT;
-    inode_t *n = vfs_lookup(from);
-    if (!n) return -ENOENT;
+    int err;
+    inode_t *n = vfs_lookup_err(from, &err);
+    if (!n) return err;
     if (is_protected(n)) return -EBUSY;
+    if ((err = may_modify_dir(n->parent, n))) return err;
     inode_t *dir; char name[60];
-    int err = lookup_parent(to, &dir, name);
+    err = lookup_parent_err(to, &dir, name);
     if (err) return err;
+    if ((err = may_modify_dir(dir, NULL))) return err;
     for (inode_t *a = dir; ; a = a->parent) {   /* no moving a dir into itself */
         if (a == n) return -EINVAL;
         if (a == root) break;
@@ -597,6 +680,7 @@ int sys_rename(const char *from, const char *to)
             if (existing->child) return -ENOTEMPTY;
         } else if (n->type == KX_T_DIR) return -ENOTDIR;
         if (is_protected(existing)) return -EBUSY;
+        if ((err = may_modify_dir(dir, existing))) return err;
         remove_inode(existing);
     }
     detach(n);
@@ -615,9 +699,10 @@ int sys_chdir(const char *path)
     char abs[256];
     int err = path_normalize(current->cwd, path, abs, sizeof abs);
     if (err) return err;
-    inode_t *n = lookup_abs(abs);
-    if (!n) return -ENOENT;
+    inode_t *n = lookup_abs_err(abs, &err);
+    if (!n) return err;
     if (n->type != KX_T_DIR) return -ENOTDIR;
+    if ((err = vfs_permission(n, MAY_X))) return err;
     strlcpy(current->cwd, abs, sizeof current->cwd);
     return 0;
 }
@@ -672,4 +757,30 @@ int sys_dup2(int fd, int nfd)
     if (current->fds[nfd]) file_close(current->fds[nfd]);
     current->fds[nfd] = file_dup(f);
     return nfd;
+}
+
+int sys_chmod(const char *path, uint32_t mode)
+{
+    if (!user_str_ok(path, 256)) return -EFAULT;
+    int err;
+    inode_t *n = vfs_lookup_err(path, &err);
+    if (!n) return err;
+    if (current->euid != 0 && current->euid != n->uid) return -EPERM;
+    if (n->type == KX_T_CHR || n->gen) return -EPERM;
+    n->mode = mode & 07777;
+    return 0;
+}
+
+int sys_chown(const char *path, int uid, int gid)
+{
+    if (!user_str_ok(path, 256)) return -EFAULT;
+    int err;
+    inode_t *n = vfs_lookup_err(path, &err);
+    if (!n) return err;
+    if (current->euid != 0) return -EPERM;
+    if (n->type == KX_T_CHR || n->gen) return -EPERM;
+    if (uid >= 0) n->uid = uid;
+    if (gid >= 0) n->gid = gid;
+    n->mode &= ~(uint32_t)(S_ISUID | S_ISGID);   /* like Linux: chown drops setuid */
+    return 0;
 }

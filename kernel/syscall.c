@@ -59,6 +59,22 @@ static int sys_signal(int sig, int disp)
     return old;
 }
 
+static int sys_setuid(int uid)
+{
+    if (uid < 0) return -EINVAL;
+    if (current->euid == 0) { current->uid = current->euid = uid; return 0; }
+    if (uid == current->uid) { current->euid = uid; return 0; }
+    return -EPERM;
+}
+
+static int sys_setgid(int gid)
+{
+    if (gid < 0) return -EINVAL;
+    if (current->euid == 0) { current->gid = current->egid = gid; return 0; }
+    if (gid == current->gid) { current->egid = gid; return 0; }
+    return -EPERM;
+}
+
 static int sys_ttysize(struct kx_winsize *w)
 {
     if (!user_ok(w, sizeof *w)) return -EFAULT;
@@ -100,7 +116,8 @@ void syscall_dispatch(regs_t *r)
     case SYS_GETPPID:  ret = current->ppid; break;
     case SYS_PROCINFO: ret = sys_procinfo((int)a, (struct kx_procinfo *)b); break;
     case SYS_LSEEK:    ret = sys_lseek(a, (int)b, c); break;
-    case SYS_REBOOT:   sys_reboot(a); ret = -EIO; break;
+    case SYS_REBOOT:   if (current->euid != 0) { ret = -EPERM; break; }
+                       sys_reboot(a); ret = -EIO; break;
     case SYS_UNAME:    ret = sys_uname((struct kx_utsname *)a); break;
     case SYS_MEMINFO:  ret = sys_meminfo((struct kx_meminfo *)a); break;
     case SYS_SETPGID:  ret = sys_setpgid((int)a, (int)b); break;
@@ -109,9 +126,17 @@ void syscall_dispatch(regs_t *r)
     case SYS_TCGETPGRP: ret = tty_fg_pgrp; break;
     case SYS_TIME:     ret = (int)now_epoch(); break;
     case SYS_SIGNAL:   ret = sys_signal((int)a, (int)b); break;
-    case SYS_TTYMODE:  ret = tty_mode; if (a == TTY_RAW || a == TTY_COOKED) tty_mode = a; break;
+    case SYS_TTYMODE:  ret = tty_mode; if (a <= TTY_NOECHO) tty_mode = a; break;
     case SYS_YIELD:    schedule(); ret = 0; break;
     case SYS_TTYSIZE:  ret = sys_ttysize((struct kx_winsize *)a); break;
+    case SYS_GETUID:   ret = current->uid; break;
+    case SYS_GETEUID:  ret = current->euid; break;
+    case SYS_GETGID:   ret = current->gid; break;
+    case SYS_GETEGID:  ret = current->egid; break;
+    case SYS_SETUID:   ret = sys_setuid((int)a); break;
+    case SYS_SETGID:   ret = sys_setgid((int)a); break;
+    case SYS_CHMOD:    ret = sys_chmod((const char *)a, b); break;
+    case SYS_CHOWN:    ret = sys_chown((const char *)a, (int)b, (int)c); break;
     default:           ret = -ENOSYS; break;
     }
     r->eax = (uint32_t)ret;

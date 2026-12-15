@@ -1,2 +1,2 @@
 # /etc/rc - run once by init at boot
-cat /etc/motd
+echo "Kitun-ix: boot complete."

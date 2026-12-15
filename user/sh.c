@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <kitunix.h>
+#include <pwd.h>
 
 #define MAXTOK  256
 #define MAXARGS 64
@@ -31,6 +32,7 @@ static int last_status;
 static int interactive;
 static pid_t shell_pgid;
 static char hostname[32] = "kitunix";
+static char username[32] = "?";
 
 /* ---------------- tokenizer ---------------- */
 
@@ -83,7 +85,7 @@ static int tokenize(const char *p)
             } else if (*p == '$' && p[1] == '$') {
                 char b[12]; snprintf(b, sizeof b, "%d", getpid()); emit_str(b); p += 2;
             } else if (*p == '~' && t->s == emit_start() && (p[1] == '/' || p[1] == 0 || p[1] == ' ')) {
-                emit_str("/root"); p++;
+                emit_str(getenv("HOME")); p++;
             } else {
                 emit(*p++);
             }
@@ -109,7 +111,7 @@ static int builtin(cmd_t *c, int *handled)
     *handled = 1;
     const char *n = c->argv[0];
     if (!strcmp(n, "cd")) {
-        const char *dir = c->argc > 1 ? c->argv[1] : "/root";
+        const char *dir = c->argc > 1 ? c->argv[1] : getenv("HOME");
         if (chdir(dir) < 0) { fprintf(stderr, "cd: %s: %s\n", dir, strerror(errno)); return 1; }
         return 0;
     }
@@ -118,14 +120,15 @@ static int builtin(cmd_t *c, int *handled)
         if (getcwd(buf, sizeof buf)) printf("%s\n", buf);
         return 0;
     }
-    if (!strcmp(n, "exit")) {
+    if (!strcmp(n, "exit") || !strcmp(n, "logout")) {
         fflush(stdout);
         exit(c->argc > 1 ? atoi(c->argv[1]) : last_status);
     }
     if (!strcmp(n, "help")) {
-        printf("Kitun-ix shell builtins: cd pwd exit help jobs wait\n"
+        printf("Kitun-ix shell builtins: cd pwd exit logout help jobs wait\n"
                "Operators: cmd | cmd, < file, > file, >> file, cmd &, a ; b, a && b, a || b\n"
-               "Programs live in /bin - try 'ls /bin'.\n");
+               "Programs live in /bin - try 'ls /bin'.\n"
+               "Users: useradd, userdel, passwd, su, login, id, whoami, chmod, chown.\n");
         return 0;
     }
     if (!strcmp(n, "wait")) {
@@ -305,7 +308,17 @@ static void prompt(void)
 {
     char cwd[256];
     if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "?");
-    printf("\033[1;32mroot@%s\033[0m:\033[1;34m%s\033[0m# ", hostname, cwd);
+    /* show ~ for the home directory, like bash */
+    const char *home = getenv("HOME");
+    char shown[256];
+    size_t hl = home ? strlen(home) : 0;
+    if (hl > 1 && !strncmp(cwd, home, hl) && (cwd[hl] == 0 || cwd[hl] == '/'))
+        snprintf(shown, sizeof shown, "~%s", cwd + hl);
+    else
+        snprintf(shown, sizeof shown, "%s", cwd);
+    int root = geteuid() == 0;
+    printf("\033[1;%dm%s@%s\033[0m:\033[1;34m%s\033[0m%c ", root ? 31 : 32, username, hostname, shown,
+           root ? '#' : '$');
     fflush(stdout);
 }
 
@@ -313,6 +326,9 @@ static void load_hostname(void)
 {
     struct kx_utsname u;
     if (kx_uname(&u) == 0 && u.nodename[0]) strncpy(hostname, u.nodename, sizeof hostname - 1);
+    struct passwd *pw = getpwuid(geteuid());
+    if (pw) strncpy(username, pw->pw_name, sizeof username - 1);
+    else snprintf(username, sizeof username, "%d", geteuid());
 }
 
 int main(int argc, char **argv)
@@ -341,7 +357,7 @@ int main(int argc, char **argv)
     char line[1024];
     for (;;) {
         reap_jobs();
-        if (interactive) prompt();
+        if (interactive) { kx_ttymode(TTY_COOKED); prompt(); }
         int len = 0;
         for (;;) {
             int r = read(0, line + len, sizeof line - 1 - len);
