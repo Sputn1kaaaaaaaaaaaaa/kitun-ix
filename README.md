@@ -143,11 +143,25 @@ poweroff
 
 ```
 boot/boot.S        CD boot loader (16-bit -> 32-bit)
-kernel/            kernel (entry, interrupts, mm, processes, vfs, ext2, ata, drivers, syscalls)
+kernel/
+  kernel.h         kernel-wide header (included from every subdirectory)
+  main.c           boot entry point and init
+  proc.c syscall.c processes, ELF loading, syscall dispatch
+  lib.c            kernel string/memory helpers
+  arch/            i686 support: entry.S, isr.S, gdt.c, idt.c, linker.ld
+  mm/              physical memory and kernel heap
+  drivers/         ata (disk), keyboard, tty, console, timer
+  fs/              vfs, ext2, initrd.S (the boot initrd is mounted here)
 include/kx/abi.h   syscall numbers, structs, errno; shared by kernel and libc
 lib/fmt.c          printf formatting shared by kernel and libc
 libc/              user-space C library + crt0 + linker script
-user/              user programs (each .c becomes /bin/<name>; init goes to /sbin)
+user/              user programs, grouped by role (basename = program name)
+  core/            text and file tools (cat, ls, grep, cp, mv, ...)
+  shell/           sh, which, env, clear
+  admin/           init, login, su, passwd, useradd, userdel, id, chmod, ...
+  disk/            setup, mkfs.ext2, mount, umount, df, sync
+  sys/             ps, kill, free, uptime, uname, date, reboot, poweroff, ...
+  apps/            edit, fetch, memtest
 rootfs/            extra files copied into the initrd (/etc, /root, ...)
 tools/test.py      automated boot test
 ```

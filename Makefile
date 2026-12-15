@@ -22,8 +22,9 @@ KCFLAGS := $(COMMON_CFLAGS) -Ikernel
 UCFLAGS := $(COMMON_CFLAGS) -Ilibc/include
 ASFLAGS := -m32 -nostdinc -Iinclude
 
-KERNEL_C := $(wildcard kernel/*.c) lib/fmt.c
-KERNEL_S := kernel/entry.S kernel/isr.S
+KHEADERS := $(shell find kernel -name '*.h') $(wildcard include/kx/*.h)
+KERNEL_C := $(sort $(shell find kernel -name '*.c')) lib/fmt.c
+KERNEL_S := kernel/arch/entry.S kernel/arch/isr.S
 KOBJS := $(patsubst %.c,$(B)/k/%.o,$(KERNEL_C)) $(patsubst %.S,$(B)/k/%.o,$(KERNEL_S)) $(B)/k/initrd.o
 
 LIBC_C := $(wildcard libc/*.c) lib/fmt.c
@@ -31,7 +32,13 @@ LIBC_OBJS := $(patsubst %.c,$(B)/u/%.o,$(LIBC_C))
 CRT0 := $(B)/u/crt0.o
 UHEADERS := $(wildcard libc/include/*.h libc/include/sys/*.h include/kx/*.h)
 
-PROGS := $(patsubst user/%.c,%,$(wildcard user/*.c))
+# Userland sources are grouped by role under user/; the program name is the
+# file's basename. init is the only program installed in /sbin.
+USER_SRCS := $(sort $(shell find user -name '*.c'))
+PROGS := $(basename $(notdir $(USER_SRCS)))
+ifneq ($(words $(sort $(PROGS))),$(words $(PROGS)))
+$(error two user programs share a file name)
+endif
 SBIN_PROGS := init
 BIN_PROGS := $(filter-out $(SBIN_PROGS),$(PROGS))
 ROOT := $(B)/root
@@ -65,15 +72,22 @@ $(B)/libc.a: $(LIBC_OBJS)
 	@rm -f $@
 	ar rcs $@ $^
 
-$(B)/bin/%: $(B)/u/user/%.o $(CRT0) $(B)/libc.a libc/user.ld
-	@mkdir -p $(dir $@)
-	$(LD) -m elf_i386 -T libc/user.ld -s -o $@ $(CRT0) $< $(B)/libc.a
+# One link rule per source file: build/{bin,sbin}/<name> from build/u/user/<dir>/<name>.o
+define USER_PROG_RULE
+$(B)/$(2)/$(1): $(B)/u/$(3).o $(CRT0) $(B)/libc.a libc/user.ld
+	@mkdir -p $$(dir $$@)
+	$$(LD) -m elf_i386 -T libc/user.ld -s -o $$@ $$(CRT0) $$< $(B)/libc.a
+endef
+define USER_PROG_DISPATCH
+$(eval $(call USER_PROG_RULE,$(1),$(if $(filter $(1),$(SBIN_PROGS)),sbin,bin),$(2)))
+endef
+$(foreach s,$(USER_SRCS),$(call USER_PROG_DISPATCH,$(strip $(basename $(notdir $(s)))),$(strip $(basename $(s)))))
 
 $(ROOT)/bin/%: $(B)/bin/%
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(ROOT)/sbin/%: $(B)/bin/%
+$(ROOT)/sbin/%: $(B)/sbin/%
 	@mkdir -p $(dir $@)
 	cp $< $@
 
@@ -88,7 +102,7 @@ $(B)/initrd.tar: $(ROOT_BINS) $(ROOT_FILES)
 	tar --format=ustar --owner=0 --group=0 -cf $@ -C $(ROOT) .
 
 # ---------- kernel ----------
-$(B)/k/%.o: %.c $(wildcard kernel/*.h include/kx/*.h)
+$(B)/k/%.o: %.c $(KHEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(KCFLAGS) -c $< -o $@
 
@@ -96,12 +110,12 @@ $(B)/k/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-$(B)/k/initrd.o: kernel/initrd.S $(B)/initrd.tar
+$(B)/k/initrd.o: kernel/fs/initrd.S $(B)/initrd.tar
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -DINITRD_PATH='"$(B)/initrd.tar"' -c $< -o $@
 
-$(B)/kernel.elf: $(KOBJS) kernel/linker.ld
-	$(LD) -m elf_i386 --no-warn-rwx-segments -T kernel/linker.ld -o $@ $(KOBJS)
+$(B)/kernel.elf: $(KOBJS) kernel/arch/linker.ld
+	$(LD) -m elf_i386 --no-warn-rwx-segments -T kernel/arch/linker.ld -o $@ $(KOBJS)
 
 $(B)/kernel.bin: $(B)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
