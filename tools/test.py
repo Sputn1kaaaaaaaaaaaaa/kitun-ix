@@ -233,6 +233,85 @@ def shell_tests():
     return f, n + 1
 
 
+# A C program that exercises the compiler and libc: printf formats, malloc/
+# realloc, strings, file I/O, getenv, qsort with a callback, signed/unsigned
+# arithmetic, struct copies, the password hash and the exit status.
+CC_TEST_PROGRAM = [
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    '#include <kitunix.h>',
+    'struct pt { int x; char c; };',
+    'static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }',
+    'int main(int argc, char **argv) {',
+    '  int v[5] = {5, 3, 9, 1, 7};',
+    '  qsort(v, 5, sizeof v[0], cmp);',
+    '  printf("sorted %d %d %d %d %d\\n", v[0], v[1], v[2], v[3], v[4]);',
+    '  char *s = malloc(4); strcpy(s, "ab"); s = realloc(s, 100); strcat(s, "cdef");',
+    '  printf("str %s %d %x [%-4s] [%3d]\\n", s, (int)strlen(s), 255, "x", 7);',
+    '  FILE *f = fopen("/tmp/kcc.txt", "w"); fprintf(f, "line %d\\n", 7); fclose(f);',
+    '  char buf[64]; f = fopen("/tmp/kcc.txt", "r"); fgets(buf, sizeof buf, f); fclose(f);',
+    '  printf("file %s", buf);',
+    '  printf("env %s\\n", getenv("HOME"));',
+    '  unsigned u = 0xF0000000u; int i = -7; signed char sc = (signed char)200;',
+    '  printf("math %u %d %d %u %d\\n", u >> 28, i / 2, i % 3, (unsigned)i / 2, sc);',
+    '  struct pt p = {3, 0x7a}, q; q = p;',
+    '  printf("struct %d %c\\n", q.x, q.c);',
+    '  printf("hash %s\\n", kx_crypt("secret", "abc"));',
+    '  return argc + 2;',
+    '}',
+]
+CC_TEST_WANT = ["sorted 1 3 5 7 9", "str abcdef 6 ff [x   ] [  7]", "file line 7", "env /root",
+                "math 15 -3 -1 2147483644 -56", "struct 3 z", "hash $5k$abc$", "status=3"]
+
+
+def write_file_steps(path, lines):
+    """Shell commands that write `lines` to `path` (single-quoted echo)."""
+    cmds = []
+    for i, line in enumerate(lines):
+        assert "'" not in line and "!" not in line
+        cmds.append(f"echo '{line}' {'>' if i == 0 else '>>'} {path}")
+    return cmds
+
+
+def cc_tests():
+    """The C compiler: build programs and the C library inside the VM."""
+    vm, ok = boot_login([], "root")
+    if not ok:
+        return check(False, "cc: boot", vm.log), 1
+    hello = ['#include <stdio.h>', 'int main(void) { printf("hello from kcc\\n"); return 0; }']
+    write_t = write_file_steps("/tmp/t.c", CC_TEST_PROGRAM)
+    steps = [
+        ("hello world", write_file_steps("/tmp/hello.c", hello) + ["cc -o /tmp/hello /tmp/hello.c && /tmp/hello"],
+         ["\nhello from kcc\n"], ["error"]),
+        ("a program using much of libc", write_t[:-1] + [write_t[-1] + "; cd /tmp; cc -o t t.c && ./t; echo status=$?"],
+         CC_TEST_WANT, ["error"]),
+        ("compile the C library from source", ["mkdir /tmp/lc; cd /tmp/lc; sh /usr/src/libc/build.sh; ar t libc.a"],
+         ["done: crt0.o libc.a", "\nusers.o\n"], ["error"]),
+        ("link against the freshly built libc", ["cc -nostdlib -o t2 crt0.o /tmp/t.c libc.a && ./t2; echo status=$?"],
+         CC_TEST_WANT, ["error"]),
+        ("-S, as and ld by hand", ["cc -S -o h.s /tmp/hello.c && as -o h.o h.s && ld -o h2 /usr/lib/crt0.o h.o /usr/lib/libc.a && ./h2"],
+         ["\nhello from kcc\n"], ["error"]),
+        ("-E and -D", ["echo 'VALUE NAME' > m.c; cc -E -DVALUE=42 -DNAME=x m.c"], ["\n42 x\n"], []),
+        ("errors point at the line", ["echo 'int main(void) { return y; }' > bad.c; cc bad.c; echo status=$?"],
+         ["bad.c:1: error: undefined variable 'y'", "status=1"], []),
+    ]
+    f, n = run_steps(vm, steps, "cc")
+    # both libcs (built by gcc on the host, and by kcc in the VM) must agree
+    vm.buf = ""
+    vm.send("cd /tmp; ./t | grep hash > h1; lc/t2 | grep hash > h2; cat h1 h2; echo HASH-END")
+    vm.read_until(lambda b: b.count("HASH-END") >= 2, 60)   # the echoed command, then the output
+    hashes = [l for l in ANSI.sub("", vm.buf).splitlines() if l.startswith("hash $5k$")]
+    f += check(len(hashes) == 2 and hashes[0] == hashes[1], "cc: same password hash from both C libraries", vm.buf)
+    vm.send("poweroff")
+    try:
+        vm.p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    vm.close()
+    return f, n + 1
+
+
 def disk_tests():
     """Install to a blank disk, then check that everything survives reboots."""
     tmp = tempfile.mkdtemp(prefix="kxdisk")
@@ -280,6 +359,9 @@ def disk_tests():
         ("mounted disk can't be written raw", ["mount /dev/hdb /mnt; cp /persist /dev/hdb; umount /mnt"],
          ["Device or resource busy"], []),
         ("mount refuses a non-ext2 device", ["mount /dev/null /mnt"], ["not a block device"], []),
+        ("the C compiler works on the installed system",
+         write_file_steps("/root/hi.c", ['#include <stdio.h>', 'int main(void) { puts("built-on-disk"); return 0; }']) +
+         ["cc -o /usr/bin/hi /root/hi.c && hi; ls /usr/src/libc | grep -c users.c"], ["\nbuilt-on-disk\n1\n"], ["error"]),
     ]
     f, n = run_steps(vm, steps, "disk")
     fails += f
@@ -467,7 +549,7 @@ def main():
         failures += 1
     vm.close()
     total = len(TESTS) + 1 + extra
-    for fn in (shell_tests, disk_tests):
+    for fn in (shell_tests, cc_tests, disk_tests):
         f, n = fn()
         failures += f
         total += n

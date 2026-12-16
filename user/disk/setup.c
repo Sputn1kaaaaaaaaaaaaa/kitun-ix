@@ -115,8 +115,8 @@ int main(int argc, char **argv)
     if (mount("/dev/hda", TARGET, 0) < 0) { fprintf(stderr, "setup: mount: %s\n", strerror(errno)); return 1; }
 
     printf("Copying files...\n");
-    static const char *trees[] = { "etc", "root", "home" };
-    for (unsigned i = 0; i < 3; i++) {
+    static const char *trees[] = { "etc", "root", "home", "usr" };
+    for (unsigned i = 0; i < sizeof trees / sizeof trees[0]; i++) {
         char s[64], t[64];
         snprintf(s, sizeof s, "/%s", trees[i]);
         snprintf(t, sizeof t, "%s/%s", TARGET, trees[i]);

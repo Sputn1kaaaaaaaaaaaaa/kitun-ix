@@ -6,67 +6,163 @@
 #include <errno.h>
 #include <signal.h>
 
-/* ---- malloc: first-fit free list on top of sbrk ---- */
-typedef struct blk { size_t size; int free; struct blk *next; } blk_t;
-static blk_t *head, *tail;
+/* ---- malloc: segregated free lists with boundary tags, on top of sbrk ----
+ *
+ * Every block has a 4-byte header and footer holding its size (a multiple
+ * of 8) and an "allocated" bit, so neighbours can be found and merged in
+ * O(1) when a block is freed. Free blocks sit on one of NBINS doubly linked
+ * lists by size class; the links live in the free block's payload.
+ * Payloads are 8-byte aligned. Each sbrk region starts with a padding word
+ * and an allocated "prologue" block and ends with an allocated size-0
+ * "epilogue" header, so merging never runs off either end.
+ */
+#define WSIZE 4u
+#define DSIZE 8u
+#define MINBLK 16u
+#define NBINS 24
+#define PACK(sz, a) ((sz) | (a))
+#define GETW(p) (*(unsigned *)(p))
+#define PUTW(p, v) (*(unsigned *)(p) = (v))
+#define BSIZE(p) (GETW(p) & ~7u)
+#define BUSED(p) (GETW(p) & 1u)
+#define HDRP(bp) ((char *)(bp) - WSIZE)
+#define FTRP(bp) ((char *)(bp) + BSIZE(HDRP(bp)) - DSIZE)
+#define NEXT_BLKP(bp) ((char *)(bp) + BSIZE((char *)(bp) - WSIZE))
+#define PREV_BLKP(bp) ((char *)(bp) - BSIZE((char *)(bp) - DSIZE))
+#define PRED(bp) (((char **)(bp))[0])
+#define SUCC(bp) (((char **)(bp))[1])
+
+static char *bins[NBINS];
+static char *heap_end;          /* just past the current region's epilogue */
+
+static int bin_index(unsigned size)
+{
+    int i = 0;
+    while (i < NBINS - 1 && size > (32u << i)) i++;
+    return i;
+}
+
+static void list_insert(char *bp)
+{
+    int i = bin_index(BSIZE(HDRP(bp)));
+    PRED(bp) = NULL;
+    SUCC(bp) = bins[i];
+    if (bins[i]) PRED(bins[i]) = bp;
+    bins[i] = bp;
+}
+
+static void list_remove(char *bp)
+{
+    int i = bin_index(BSIZE(HDRP(bp)));
+    if (PRED(bp)) SUCC(PRED(bp)) = SUCC(bp);
+    else bins[i] = SUCC(bp);
+    if (SUCC(bp)) PRED(SUCC(bp)) = PRED(bp);
+}
+
+static void set_block(char *bp, unsigned size, unsigned used)
+{
+    PUTW(HDRP(bp), PACK(size, used));
+    PUTW((char *)bp + size - DSIZE, PACK(size, used));
+}
+
+/* Merge a free block with free neighbours and put it on a list. */
+static char *coalesce(char *bp)
+{
+    unsigned size = BSIZE(HDRP(bp));
+    char *next = NEXT_BLKP(bp);
+    if (!BUSED(HDRP(next))) {
+        list_remove(next);
+        size += BSIZE(HDRP(next));
+    }
+    if (!BUSED((char *)bp - DSIZE)) {
+        char *prev = PREV_BLKP(bp);
+        list_remove(prev);
+        size += BSIZE(HDRP(prev));
+        bp = prev;
+    }
+    set_block(bp, size, 0);
+    list_insert(bp);
+    return bp;
+}
+
+static char *extend_heap(unsigned need)
+{
+    unsigned grow = need + 64 < 65536 ? 65536 : (need + 64 + 4095) & ~4095u;
+    char *p = sbrk(grow);
+    if (p == (char *)-1) return NULL;
+    char *bp;
+    unsigned size;
+    if (heap_end && p == heap_end) {
+        /* contiguous: the old epilogue header becomes this block's header */
+        bp = p;
+        size = grow;
+        heap_end = p + grow;
+    } else {
+        char *q = (char *)(((unsigned)p + 7) & ~7u);
+        unsigned region = (grow - (unsigned)(q - p)) & ~7u;
+        PUTW(q, 0);                              /* padding */
+        PUTW(q + WSIZE, PACK(DSIZE, 1));         /* prologue header */
+        PUTW(q + 2 * WSIZE, PACK(DSIZE, 1));     /* prologue footer */
+        bp = q + 4 * WSIZE;
+        size = region - 4 * WSIZE;
+        heap_end = q + region;
+    }
+    set_block(bp, size, 0);
+    PUTW(HDRP(NEXT_BLKP(bp)), PACK(0, 1));        /* new epilogue */
+    return coalesce(bp);
+}
+
+/* Mark a free block allocated, splitting off the unused tail. */
+static void place(char *bp, unsigned asize)
+{
+    unsigned csize = BSIZE(HDRP(bp));
+    list_remove(bp);
+    if (csize - asize >= MINBLK) {
+        set_block(bp, asize, 1);
+        char *rest = NEXT_BLKP(bp);
+        set_block(rest, csize - asize, 0);
+        list_insert(rest);
+    } else {
+        set_block(bp, csize, 1);
+    }
+}
+
+static unsigned adjust_size(size_t n)
+{
+    if (n <= DSIZE) return MINBLK;
+    return (unsigned)((n + DSIZE + 7) & ~7u);
+}
 
 void *malloc(size_t n)
 {
     if (n == 0) n = 1;
-    n = (n + 15) & ~15u;
-    for (blk_t *b = head; b; b = b->next) {
-        if (b->free && b->size >= n) {
-            if (b->size >= n + sizeof(blk_t) + 32) {
-                blk_t *nb = (blk_t *)((char *)(b + 1) + n);
-                nb->size = b->size - n - sizeof(blk_t);
-                nb->free = 1;
-                nb->next = b->next;
-                b->next = nb;
-                b->size = n;
-                if (tail == b) tail = nb;
+    if (n > 0x7fff0000u) { errno = ENOMEM; return NULL; }
+    unsigned asize = adjust_size(n);
+    for (int i = bin_index(asize); i < NBINS; i++) {
+        for (char *bp = bins[i]; bp; bp = SUCC(bp)) {
+            if (BSIZE(HDRP(bp)) >= asize) {
+                place(bp, asize);
+                return bp;
             }
-            b->free = 0;
-            return b + 1;
         }
     }
-    size_t need = n + sizeof(blk_t);
-    size_t grow = need < 16384 ? 16384 : (need + 4095) & ~4095u;
-    blk_t *b = sbrk(grow);
-    if (b == (void *)-1) { errno = ENOMEM; return NULL; }
-    b->size = grow - sizeof(blk_t);
-    b->free = 0;
-    b->next = NULL;
-    if (tail) tail->next = b; else head = b;
-    tail = b;
-    if (b->size >= n + sizeof(blk_t) + 32) {
-        blk_t *nb = (blk_t *)((char *)(b + 1) + n);
-        nb->size = b->size - n - sizeof(blk_t);
-        nb->free = 1;
-        nb->next = NULL;
-        b->next = nb;
-        b->size = n;
-        tail = nb;
-    }
-    return b + 1;
+    char *bp = extend_heap(asize);
+    if (!bp) { errno = ENOMEM; return NULL; }
+    place(bp, asize);
+    return bp;
 }
 
 void free(void *p)
 {
     if (!p) return;
-    blk_t *b = (blk_t *)p - 1;
-    b->free = 1;
-    /* coalesce adjacent free blocks that are contiguous in memory */
-    for (blk_t *c = head; c && c->next; ) {
-        if (c->free && c->next->free && (char *)(c + 1) + c->size == (char *)c->next) {
-            if (tail == c->next) tail = c;
-            c->size += sizeof(blk_t) + c->next->size;
-            c->next = c->next->next;
-        } else c = c->next;
-    }
+    char *bp = p;
+    set_block(bp, BSIZE(HDRP(bp)), 0);
+    coalesce(bp);
 }
 
 void *calloc(size_t n, size_t sz)
 {
+    if (sz && n > 0xffffffffu / sz) { errno = ENOMEM; return NULL; }
     void *p = malloc(n * sz);
     if (p) memset(p, 0, n * sz);
     return p;
@@ -75,11 +171,30 @@ void *calloc(size_t n, size_t sz)
 void *realloc(void *p, size_t n)
 {
     if (!p) return malloc(n);
-    blk_t *b = (blk_t *)p - 1;
-    if (b->size >= n) return p;
+    if (n == 0) n = 1;
+    if (n > 0x7fff0000u) { errno = ENOMEM; return NULL; }
+    char *bp = p;
+    unsigned asize = adjust_size(n);
+    unsigned csize = BSIZE(HDRP(bp));
+    if (csize >= asize) return p;
+    /* grow in place into a free neighbour */
+    char *next = NEXT_BLKP(bp);
+    if (!BUSED(HDRP(next)) && csize + BSIZE(HDRP(next)) >= asize) {
+        unsigned total = csize + BSIZE(HDRP(next));
+        list_remove(next);
+        if (total - asize >= MINBLK) {
+            set_block(bp, asize, 1);
+            char *rest = NEXT_BLKP(bp);
+            set_block(rest, total - asize, 0);
+            list_insert(rest);
+        } else {
+            set_block(bp, total, 1);
+        }
+        return p;
+    }
     void *np = malloc(n);
     if (!np) return NULL;
-    memcpy(np, p, b->size);
+    memcpy(np, p, csize - DSIZE);
     free(p);
     return np;
 }

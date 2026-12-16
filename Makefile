@@ -2,6 +2,7 @@
 #   make        -> build/kitunix.iso
 #   make run    -> boot the ISO in QEMU (VGA window + serial console on stdio)
 #   make test   -> headless boot + scripted shell session over the serial port
+#   make test-kcc -> the same, with libc, every program and cc built by kcc
 #   make disk   -> create disk.img (64 MiB, blank) if it doesn't exist yet;
 #                  `make run` attaches it - run `setup` inside to install.
 #                  It lives outside build/ so `make clean` never erases it.
@@ -28,7 +29,7 @@ KERNEL_S := kernel/arch/entry.S kernel/arch/isr.S
 KOBJS := $(patsubst %.c,$(B)/k/%.o,$(KERNEL_C)) $(patsubst %.S,$(B)/k/%.o,$(KERNEL_S)) $(B)/k/initrd.o
 
 LIBC_C := $(wildcard libc/*.c) lib/fmt.c
-LIBC_OBJS := $(patsubst %.c,$(B)/u/%.o,$(LIBC_C))
+LIBC_OBJS := $(patsubst %.c,$(B)/u/%.o,$(LIBC_C)) $(B)/u/libc/syscall.o
 CRT0 := $(B)/u/crt0.o
 UHEADERS := $(wildcard libc/include/*.h libc/include/sys/*.h include/kx/*.h)
 
@@ -45,9 +46,18 @@ ROOT := $(B)/root
 ROOT_BINS := $(addprefix $(ROOT)/bin/,$(BIN_PROGS)) $(addprefix $(ROOT)/sbin/,$(SBIN_PROGS))
 ROOT_FILES := $(shell find rootfs -type f 2>/dev/null)
 
+# The C toolchain (compiler, assembler, linker, ar) is one program, /bin/cc;
+# /bin/as, /bin/ld and /bin/ar are small front-ends from user/devel/.
+KCC_C := $(sort $(wildcard toolchain/*.c))
+KCC_OBJS := $(patsubst %.c,$(B)/u/%.o,$(KCC_C))
+KCC_HEADERS := $(wildcard toolchain/include/*.h)
+ROOT_BINS += $(ROOT)/bin/cc
+# What the compiler needs at run time, installed under /usr
+LIBC_SRC := $(wildcard libc/*.c libc/*.S) lib/fmt.c libc/build.sh
+
 ISO := $(B)/kitunix.iso
 
-.PHONY: all iso run run-nographic test clean disk
+.PHONY: all iso run run-nographic test test-kcc clean disk kcc-host
 all: iso
 iso: $(ISO)
 
@@ -63,6 +73,10 @@ $(B)/boot.bin: boot/boot.S
 $(B)/u/%.o: %.c $(UHEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(UCFLAGS) -c $< -o $@
+
+$(B)/u/libc/%.o: libc/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(CRT0): libc/crt0.S
 	@mkdir -p $(dir $@)
@@ -83,6 +97,21 @@ $(eval $(call USER_PROG_RULE,$(1),$(if $(filter $(1),$(SBIN_PROGS)),sbin,bin),$(
 endef
 $(foreach s,$(USER_SRCS),$(call USER_PROG_DISPATCH,$(strip $(basename $(notdir $(s)))),$(strip $(basename $(s)))))
 
+# ---------- C toolchain ----------
+$(KCC_OBJS): toolchain/cc.h
+$(B)/u/user/devel/%.o: user/devel/tool.h
+
+$(B)/bin/cc: $(KCC_OBJS) $(CRT0) $(B)/libc.a libc/user.ld
+	@mkdir -p $(dir $@)
+	$(LD) -m elf_i386 -T libc/user.ld -s -o $@ $(CRT0) $(KCC_OBJS) $(B)/libc.a
+
+# The same toolchain built for the host (Linux), for development:
+#   make kcc-host && build/host/kcc -nostdinc -Itoolchain/include -Ilibc/include -Iinclude -S x.c
+kcc-host: $(B)/host/kcc
+$(B)/host/kcc: $(KCC_C) toolchain/cc.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wno-unused-function -o $@ $(KCC_C)
+
 $(ROOT)/bin/%: $(B)/bin/%
 	@mkdir -p $(dir $@)
 	cp $< $@
@@ -91,10 +120,18 @@ $(ROOT)/sbin/%: $(B)/sbin/%
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(B)/initrd.tar: $(ROOT_BINS) $(ROOT_FILES)
+$(B)/initrd.tar: $(ROOT_BINS) $(ROOT_FILES) $(UHEADERS) $(KCC_HEADERS) $(LIBC_SRC) $(B)/libc.a $(CRT0)
 	@mkdir -p $(ROOT)
 	cp -r rootfs/. $(ROOT)/
 	mkdir -p $(ROOT)/home
+	mkdir -p $(ROOT)/usr/bin $(ROOT)/usr/include/sys $(ROOT)/usr/include/kx $(ROOT)/usr/lib/cc/include $(ROOT)/usr/src/libc
+	cp libc/include/*.h $(ROOT)/usr/include/
+	cp libc/include/sys/*.h $(ROOT)/usr/include/sys/
+	cp include/kx/*.h $(ROOT)/usr/include/kx/
+	cp $(KCC_HEADERS) $(ROOT)/usr/lib/cc/include/
+	cp $(B)/libc.a $(ROOT)/usr/lib/libc.a
+	cp $(CRT0) $(ROOT)/usr/lib/crt0.o
+	cp $(LIBC_SRC) $(ROOT)/usr/src/libc/
 	chmod -R go-w $(ROOT)
 	chmod 600 $(ROOT)/etc/shadow
 	chmod 700 $(ROOT)/root
@@ -149,5 +186,14 @@ run-nographic: $(ISO) $(DISK)
 test: $(ISO)
 	python3 tools/test.py $(ISO)
 
+# Rebuild libc, all programs and the compiler itself with kcc (in build-kcc/)
+# and run the whole test suite on that image.
+test-kcc: $(B)/host/kcc
+	rm -rf build-kcc
+	$(MAKE) B=build-kcc iso
+	sh tools/kcc-userland.sh $(B)/host/kcc build-kcc
+	$(MAKE) B=build-kcc iso
+	python3 tools/test.py build-kcc/kitunix.iso
+
 clean:
-	rm -rf build
+	rm -rf build build-kcc

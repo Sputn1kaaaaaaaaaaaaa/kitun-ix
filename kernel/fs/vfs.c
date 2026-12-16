@@ -131,7 +131,7 @@ static void attach(inode_t *dir, inode_t *n)
 static void inode_free(inode_t *n)
 {
     if (n->fs) ext2_release(n);
-    else kfree(n->data);
+    else if (n->cap) kfree(n->data);   /* cap 0: data is borrowed from the initrd */
     kfree(n);
 }
 
@@ -529,10 +529,12 @@ void initrd_load(const uint8_t *tar, uint32_t len)
             inode_t *f = dir_find(dir, slash + 1, strlen(slash + 1));
             if (!f) f = inode_new(dir, slash + 1, KX_T_FILE);
             if (f && size) {
-                f->data = kmalloc(size);
-                if (!f->data) panic("initrd: out of memory");
-                memcpy(f->data, tar + off + 512, size);
-                f->size = f->cap = size;
+                /* used in place: the initrd stays in memory for good, so the
+                   kernel heap isn't spent on a second copy. cap 0 marks the
+                   data as borrowed; the first write copies it. */
+                f->data = (char *)(tar + off + 512);
+                f->size = size;
+                f->cap = 0;
             }
             if (f) { f->mtime = mtime; f->mode = mode; f->uid = uid; f->gid = gid; }
             nfiles++;
@@ -725,10 +727,16 @@ int sys_write(int fd, const char *buf, uint32_t n)
         if (r > 0) f->off += r;
         return r;
     }
-    if (end > ino->cap) {
+    if (end > ino->cap || (!ino->cap && ino->data)) {
         uint32_t cap = ino->cap ? ino->cap : 64;
-        while (cap < end) cap *= 2;
-        char *nd = krealloc(ino->data, cap);
+        while (cap < end || cap < ino->size) cap *= 2;
+        char *nd;
+        if (!ino->cap && ino->data) {        /* borrowed from the initrd: copy */
+            nd = kmalloc(cap);
+            if (nd) memcpy(nd, ino->data, ino->size);
+        } else {
+            nd = krealloc(ino->data, cap);
+        }
         if (!nd) return -ENOSPC;
         ino->data = nd;
         ino->cap = cap;

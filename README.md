@@ -7,7 +7,7 @@ The build produces a bootable CD image, `build/kitunix.iso`, meant to be run in
 a virtual machine such as QEMU, VirtualBox or VMware, using BIOS/legacy boot.
 
 Nothing third-party runs on the target. The boot loader, kernel, C library,
-shell and utilities are all part of this tree.
+shell, utilities and the system's own C compiler are all part of this tree.
 
 ## Quick start
 
@@ -50,9 +50,10 @@ first in the boot order, and run `setup`. Disks above 2 GB are used only up to 2
 | **Filesystem** | A VFS that caches directory trees in memory. Each tree is either RAM-only or backed by an **ext2** filesystem on disk, read and written by the kernel's own ext2 driver. Writes go to disk as each system call completes, so closing the VM window loses nothing. Mount points: `mount`/`umount` system calls, plus `statfs`. The live system comes from a ustar initrd linked into the kernel. `/dev` has `console`, `tty`, `null`, `zero`, `random` and the disks `hda`–`hdd`. `/proc` has `meminfo`, `uptime`, `cpuinfo`, `version`, `mounts` and `disks`. Also supports pipes, `dup`/`dup2`, `rename`, `unlink`, `rmdir` and `lseek`. |
 | **Disk** | ATA/IDE driver (PIO, LBA28) that probes all four IDE positions and skips the CD drive, with a write-through sector cache. |
 | **Drivers / TTY** | VGA text console with an ANSI escape parser (colors, cursor movement). 16550 serial console, mirrored for both input and output. PS/2 keyboard. CMOS RTC. PIT timer. The TTY has cooked mode with line editing (^C kills the foreground process group, plus ^D and ^U) and a raw mode. ACPI power-off and keyboard-controller reboot. |
-| **libc** (`libc/`) | Syscall wrappers, stdio (buffered `FILE`, printf family), malloc on top of `sbrk`, string functions, dirent, time, and environment variables (`environ`, `getenv`/`setenv`, `PATH` search). |
+| **libc** (`libc/`) | Syscall wrappers, stdio (buffered `FILE`, printf family), malloc on top of `sbrk` (segregated free lists with boundary tags), string functions, dirent, time, and environment variables (`environ`, `getenv`/`setenv`, `PATH` search). |
 | **Users** | Real and effective uid/gid per process. Owner, group and mode on every file, checked on open, exec, path lookup, create, delete and rename. Supports setuid/setgid programs and the sticky bit. Syscalls: `setuid`, `setgid`, `chmod` and `chown`. The TTY has a no-echo mode for password entry. |
-| **Userland** (`user/`) | `init`, `login`, `useradd userdel passwd su id whoami chmod chown`, `sh`, `setup mkfs.ext2 mount umount df sync`, `ls cat more echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat env which ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`. |
+| **C toolchain** (`toolchain/`) | `cc`, a C compiler written for Kitun-ix, with its own preprocessor, assembler (`as`), linker (`ld`) and `ar`, all in one binary. It compiles C11 without floating point or `long long` to i386 code, and builds the whole system: libc, every program, and itself. The C library's source is in `/usr/src/libc`. |
+| **Userland** (`user/`) | `init`, `login`, `useradd userdel passwd su id whoami chmod chown`, `sh`, `setup mkfs.ext2 mount umount df sync`, `ls cat more echo cp mv rm mkdir rmdir touch wc head tail grep tee seq hexdump stat env which ps kill sleep uname free uptime date clear fetch memtest edit reboot poweroff true false yes`, `cc as ld ar`. |
 
 ### Users and logging in
 At boot you get a `login:` prompt. Log in as **root**, which has no password
@@ -124,6 +125,41 @@ id, whoami, chmod 640 f, chown alice:alice f, ls -l
   and `help`.
 - **Scripts:** run them with `sh file` or `sh -c "cmd"`.
 
+### Writing C programs
+
+The system ships its own C compiler, so you can write and build programs
+inside the VM:
+
+```
+edit hello.c                      (write a program, ^S save, ^Q quit)
+cc -o hello hello.c               (compile and link against /usr/lib/libc.a)
+./hello
+```
+
+`cc` accepts the usual options: `-c`, `-S`, `-E`, `-o`, `-I`, `-D`, `-U`,
+`-L`, `-l`, `-nostdlib` and `-v`. It reads `.c`, `.S` (preprocessed
+assembly), `.s`, `.o` and `.a` files. `as`, `ld` and `ar` can also be run on
+their own. Headers live in `/usr/include`, and the compiler's own headers
+(`stddef.h`, `stdarg.h`, `stdbool.h`, `stdint.h`, `limits.h`) are in
+`/usr/lib/cc/include`.
+
+To rebuild the C library from its source inside the VM:
+
+```
+mkdir /tmp/lc; cd /tmp/lc
+sh /usr/src/libc/build.sh         (leaves crt0.o and libc.a here)
+cc -nostdlib -o hello crt0.o ~/hello.c libc.a
+```
+
+Limits: no floating point, no `long long`, no inline assembly (put it in a
+`.S` file), and no bit-fields. The compiler doesn't optimize, so its programs
+are about twice the size of the gcc-built ones. `setup` copies `/usr` to the
+disk, so the compiler works the same way on an installed system.
+
+On the host, `make kcc-host` builds the same toolchain for Linux, and
+`make test-kcc` rebuilds libc, every program and the compiler itself with it,
+then runs the whole test suite on that image.
+
 ### Things to try
 
 ```
@@ -156,7 +192,11 @@ kernel/
   fs/              vfs, ext2, initrd.S (the boot initrd is mounted here)
 include/kx/abi.h   syscall numbers, structs, errno; shared by kernel and libc
 lib/fmt.c          printf formatting shared by kernel and libc
-libc/              user-space C library + crt0 + linker script
+libc/              user-space C library + crt0 + syscall stub + linker script
+toolchain/         the C compiler, assembler, linker and ar (one program: /bin/cc)
+  cpp.c parse.c gen.c   preprocessor, parser + types, i386 code generator
+  as.c ld.c ar.c        assembler, linker, archiver
+  include/              the compiler's own headers (stddef.h, stdarg.h, ...)
 user/              user programs, grouped by role (basename = program name)
   core/            text and file tools (cat, ls, grep, cp, mv, ...)
   shell/           sh, which, env, clear
@@ -164,6 +204,7 @@ user/              user programs, grouped by role (basename = program name)
   disk/            setup, mkfs.ext2, mount, umount, df, sync
   sys/             ps, kill, free, uptime, uname, date, reboot, poweroff, ...
   apps/            edit, fetch, memtest
+  devel/           as, ld, ar (front-ends for the toolchain in /bin/cc)
 rootfs/            extra files copied into the initrd (/etc, /root, ...)
 tools/test.py      automated boot test
 ```

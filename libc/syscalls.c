@@ -13,12 +13,8 @@
 
 int errno;
 
-static inline int sc(int n, int a, int b, int c)
-{
-    int r;
-    __asm__ volatile("int $0x80" : "=a"(r) : "a"(n), "b"(a), "c"(b), "d"(c) : "memory");
-    return r;
-}
+int __kx_syscall(int n, int a, int b, int c);   /* syscall.S */
+#define sc __kx_syscall
 
 static inline int ret(int r)
 {
